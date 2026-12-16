@@ -1,0 +1,51 @@
+name: Dual Exchange Screener (BSE + NSE)
+
+on:
+  schedule:
+    # Every 5 minutes, 7:30 AM to 11:25 PM IST, Monday to Saturday
+    # (If using a PRIVATE repo, change */5 2-17 to */10 3-14 to stay under 2,000 mins/month)
+    - cron: "*/5 2-17 * * 1-6"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dual-exchange-screener
+  cancel-in-progress: false
+
+jobs:
+  run-screener:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run BSE + NSE Earliest-First Screener
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python screener.py
+
+      - name: Persist deduplication state
+        run: |
+          git config user.name "screener-bot"
+          git config user.email "bot@users.noreply.github.com"
+          if [ -f state.json ] && ! git diff --quiet state.json 2>/dev/null || [ ! -z "$(git ls-files --others --exclude-standard state.json)" ]; then
+            git add state.json
+            git commit -m "Update dedup state [skip ci]"
+            git pull --rebase || true
+            git push
+          fi
