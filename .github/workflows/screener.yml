@@ -3,9 +3,14 @@ name: Dual Exchange Screener (BSE + NSE)
 on:
   schedule:
     # Every 5 minutes, 7:30 AM to 11:25 PM IST, Monday to Saturday
-    # (If using a PRIVATE repo, change */5 2-17 to */10 3-14 to stay under 2,000 mins/month)
     - cron: "*/5 2-17 * * 1-6"
   workflow_dispatch:
+    inputs:
+      send_test_ping:
+        description: "Send a test Telegram message"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -37,13 +42,14 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SEND_TEST_PING: ${{ inputs.send_test_ping || 'false' }}
         run: python screener.py
 
       - name: Persist deduplication state
         run: |
           git config user.name "screener-bot"
           git config user.email "bot@users.noreply.github.com"
-          if [ -f state.json ] && ! git diff --quiet state.json 2>/dev/null || [ ! -z "$(git ls-files --others --exclude-standard state.json)" ]; then
+          if [ -f state.json ] && { ! git diff --quiet state.json 2>/dev/null || [ -n "$(git ls-files --others --exclude-standard state.json)" ]; }; then
             git add state.json
             git commit -m "Update dedup state [skip ci]"
             git pull --rebase || true
