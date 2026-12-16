@@ -261,4 +261,175 @@ def evaluate_with_gemini(item: dict):
         "Rate the real short-term price-moving impact from 1 to 10.\n"
         "Scoring rubric:\n"
         "- 8-10: Major concrete catalyst (large order win with clear value, tender buyback, demerger, bonus/split, major capex commissioning, M&A).\n"
-        "- 6-7: Meaningful development
+        "- 6-7: Meaningful development worth inspecting (moderate order win, strategic JV, significant fundraise).\n"
+        "- 1-5: Routine compliance, board meeting notice without decision, vague/undisclosed-value minor order, procedural update, or fluff.\n"
+        "Flag dilution/negative risk clearly in the summary if applicable.\n\n"
+        f"Company: {item['company']}\n"
+        f"Filing: {item['headline'][:600]}\n\n"
+        'Respond ONLY in valid JSON: {"score": <int 1-10>, "summary": "<1 crisp sentence explaining impact & any risk>"}'
+    )
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json"},
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY,
+    }
+
+    for model in GEMINI_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        try:
+            res = requests.post(url, headers=headers, json=payload, timeout=35)
+            if res.status_code == 200:
+                raw_text = res.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text)
+                parsed = json.loads(raw_text)
+                return {
+                    "score": int(parsed.get("score", 0)),
+                    "summary": str(parsed.get("summary", "")).strip(),
+                }
+            print(f"[Gemini] {model} HTTP {res.status_code}: {res.text[:140]}")
+            if res.status_code in (429, 503):
+                time.sleep(4)
+        except Exception as e:
+            print(f"[Gemini] {model} error: {e}")
+
+    # Return None on temporary outage so main() retries on the next 5-min run
+    return None
+
+
+# ================= TELEGRAM SENDER =================
+def send_telegram_alert(item: dict, ai: dict, is_vip: bool, category: str) -> bool:
+    badge = "⭐ <b>PORTFOLIO VIP ALERT</b>" if is_vip else f"🚨 <b>{html.escape(category or 'CATALYST')} ALERT</b>"
+    company = html.escape(item["company"])
+    headline = html.escape(item["headline"][:320])
+    summary = html.escape(ai["summary"])
+    filed_at = html.escape(item["display_time"])
+    pdf_url = html.escape(item["pdf_url"], quote=True)
+
+    msg = (
+        f"{badge} | 🏛️ <b>{item['exchange']} (First to File)</b>\n\n"
+        f"<b>Company:</b> {company}\n"
+        f"<b>Impact Score:</b> {ai['score']}/10\n"
+        f"<b>Filed At:</b> {filed_at} IST\n\n"
+        f"<b>Headline:</b> {headline}\n"
+        f"<b>AI Take:</b> {summary}\n\n"
+        f'📄 <a href="{pdf_url}">View Official Filing PDF</a>'
+    )
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        res = requests.post(
+            url,
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": msg,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
+        if res.status_code != 200:
+            print(f"[Telegram] HTTP {res.status_code}: {res.text[:160]}")
+        return res.status_code == 200
+    except Exception as e:
+        print(f"[Telegram] Send error: {e}")
+        return False
+
+
+# ================= MAIN PIPELINE =================
+def main() -> None:
+    if os.environ.get("SEND_TEST_PING", "").lower() == "true":
+        try:
+            ping = requests.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+                json={
+                    "chat_id": TELEGRAM_CHAT_ID,
+                    "text": "✅ Dual-Exchange Screener (BSE + NSE) is live and connected!",
+                },
+                timeout=15,
+            )
+            print(f"[Telegram Test Ping] HTTP {ping.status_code}: {ping.text[:140]}")
+        except Exception as e:
+            print(f"[Telegram Test Ping] Error: {e}")
+
+    now_ts = time.time()
+    min_valid_ts = now_ts - (MAX_FILING_AGE_HOURS * 3600)
+
+    state = load_state(now_ts)
+    seen_ids = state["seen_ids"]
+    seen_fingerprints = state["seen_fingerprints"]
+
+    bse_filings = fetch_bse_filings()
+    nse_filings = fetch_nse_filings()
+
+    # Merge & sort strictly EARLIEST timestamp first
+    all_filings = sorted(bse_filings + nse_filings, key=lambda x: x["timestamp"])
+
+    sent_count = 0
+    gemini_calls = 0
+    dedup_skipped = 0
+
+    for item in all_filings:
+        uid = item["unique_id"]
+        if uid in seen_ids:
+            continue
+
+        if item["timestamp"] < min_valid_ts:
+            seen_ids[uid] = now_ts
+            continue
+
+        is_vip = (item["symbol"] in VIP_WATCHLIST) or (item["scrip_code"] in VIP_WATCHLIST)
+        category = detect_category(item["headline"])
+
+        if not is_vip and (not category or is_routine_noise(item["headline"], category)):
+            seen_ids[uid] = now_ts
+            continue
+
+        # Cross-exchange fingerprint: earliest exchange wins & locks it
+        comp_key = normalize_company(item["company"])
+        fingerprint = f"{comp_key}_{category or 'VIP'}"
+
+        if comp_key and fingerprint in seen_fingerprints:
+            seen_ids[uid] = now_ts
+            dedup_skipped += 1
+            continue
+
+        if is_vip:
+            ai_result = {"score": 10, "summary": "VIP Watchlist filing (auto-passed)."}
+        else:
+            if gemini_calls >= MAX_GEMINI_CALLS_PER_RUN:
+                break
+            if gemini_calls > 0:
+                time.sleep(4.2)
+            ai_result = evaluate_with_gemini(item)
+            gemini_calls += 1
+
+            if ai_result is None:
+                print(f"[Retry Next Run] {item['exchange']} | {item['company']} — Gemini unavailable")
+                continue
+
+            print(f"[Score {ai_result['score']}/10] {item['exchange']} | {item['company']} — {ai_result['summary']}")
+            if ai_result["score"] < MIN_IMPACT_SCORE:
+                seen_ids[uid] = now_ts
+                continue
+
+        if send_telegram_alert(item, ai_result, is_vip, category):
+            seen_ids[uid] = now_ts
+            if comp_key:
+                seen_fingerprints[fingerprint] = now_ts
+            sent_count += 1
+            time.sleep(1.0)
+
+    save_state({"seen_ids": seen_ids, "seen_fingerprints": seen_fingerprints})
+    print(
+        f"Run complete | BSE: {len(bse_filings)} | NSE: {len(nse_filings)} | "
+        f"AI Scored: {gemini_calls} | Cross-Exchange Deduped: {dedup_skipped} | Alerts Sent: {sent_count}"
+    )
+
+
+if __name__ == "__main__":
+    main()
+    
