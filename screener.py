@@ -3,7 +3,7 @@ import json
 import os
 import re
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import requests
@@ -26,7 +26,11 @@ MAX_FILING_AGE_HOURS = 12
 
 # Protects Gemini free-tier RPM limits on peak filing days
 MAX_GEMINI_CALLS_PER_RUN = 12
-GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+]
 
 # VIP Watchlist: Add BSE 6-digit Scrip Codes OR NSE Symbols (uppercase)
 # Filings from these bypass keyword & AI score filters
@@ -54,7 +58,7 @@ CATALYST_GROUPS = {
     "FUNDRAISE": ["preferential issue", "qualified institutional placement", "qip", "rights issue"],
 }
 
-# Routine compliance noise to drop before calling Gemini (never drops high-priority categories)
+# Routine compliance noise dropped before calling Gemini (never drops protected categories)
 NOISE_PHRASES = [
     "loss of share certificate", "duplicate share certificate", "trading window",
     "newspaper publication", "analyst / institutional investor", "investor meet",
@@ -202,7 +206,6 @@ def fetch_nse_filings() -> list:
     for attempt in range(2):
         try:
             with cffi_requests.Session(impersonate="chrome") as session:
-                # Step 1: Warm up Akamai cookies cleanly
                 session.get("https://www.nseindia.com/", timeout=12)
                 time.sleep(1.0)
                 session.get(
@@ -211,7 +214,6 @@ def fetch_nse_filings() -> list:
                 )
                 time.sleep(0.5)
 
-                # Step 2: Fetch corporate announcements API
                 res = session.get(
                     "https://www.nseindia.com/api/corporate-announcements?index=equities",
                     headers=base_headers,
@@ -253,160 +255,10 @@ def fetch_nse_filings() -> list:
 
 
 # ================= GEMINI SCORER =================
-def evaluate_with_gemini(item: dict) -> dict:
+def evaluate_with_gemini(item: dict):
     prompt = (
-        "You are a sharp Indian equity market analyst. Rate the short-term price-moving "
-        "impact of this corporate filing from 1 to 10.\n"
+        "You are a sharp Indian equity market analyst filtering corporate filings for a swing trader. "
+        "Rate the real short-term price-moving impact from 1 to 10.\n"
         "Scoring rubric:\n"
-        "- 8-10: Major catalyst (large order win, tender buyback, demerger, bonus/split, major capex commissioning, M&A).\n"
-        "- 6-7: Meaningful positive/negative development worth watching.\n"
-        "- 1-5: Routine compliance, vague update, tiny/undisclosed-value order, or administrative notice.\n\n"
-        f"Company: {item['company']}\n"
-        f"Filing: {item['headline'][:600]}\n\n"
-        'Respond ONLY in valid JSON: {"score": <int 1-10>, "summary": "<1 crisp sentence explaining why>"}'
-    )
-
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "application/json"},
-    }
-    headers = {
-        "Content-Type": "application/json",
-        "x-goog-api-key": GEMINI_API_KEY,
-    }
-
-    for model in GEMINI_MODELS:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        try:
-            res = requests.post(url, headers=headers, json=payload, timeout=20)
-            if res.status_code == 200:
-                text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-                parsed = json.loads(text)
-                return {
-                    "score": int(parsed.get("score", 0)),
-                    "summary": str(parsed.get("summary", "")).strip(),
-                }
-            print(f"[Gemini] {model} HTTP {res.status_code}: {res.text[:160]}")
-            if res.status_code == 429:
-                time.sleep(5)
-        except Exception as e:
-            print(f"[Gemini] {model} error: {e}")
-
-    return {"score": 0, "summary": "Scoring unavailable."}
-
-
-# ================= TELEGRAM SENDER =================
-def send_telegram_alert(item: dict, ai: dict, is_vip: bool, category: str) -> bool:
-    badge = "⭐ <b>PORTFOLIO VIP ALERT</b>" if is_vip else f"🚨 <b>{html.escape(category or 'CATALYST')} ALERT</b>"
-    company = html.escape(item["company"])
-    headline = html.escape(item["headline"][:320])
-    summary = html.escape(ai["summary"])
-    filed_at = html.escape(item["display_time"])
-    pdf_url = html.escape(item["pdf_url"], quote=True)
-
-    msg = (
-        f"{badge} | 🏛️ <b>{item['exchange']} (First to File)</b>\n\n"
-        f"<b>Company:</b> {company}\n"
-        f"<b>Impact Score:</b> {ai['score']}/10\n"
-        f"<b>Filed At:</b> {filed_at} IST\n\n"
-        f"<b>Headline:</b> {headline}\n"
-        f"<b>AI Take:</b> {summary}\n\n"
-        f'📄 <a href="{pdf_url}">View Official Filing PDF</a>'
-    )
-
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    try:
-        res = requests.post(
-            url,
-            json={
-                "chat_id": TELEGRAM_CHAT_ID,
-                "text": msg,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-            timeout=15,
-        )
-        if res.status_code != 200:
-            print(f"[Telegram] HTTP {res.status_code}: {res.text[:160]}")
-        return res.status_code == 200
-    except Exception as e:
-        print(f"[Telegram] Send error: {e}")
-        return False
-
-
-# ================= MAIN PIPELINE =================
-def main() -> None:
-    now_ts = time.time()
-    min_valid_ts = now_ts - (MAX_FILING_AGE_HOURS * 3600)
-
-    state = load_state(now_ts)
-    seen_ids = state["seen_ids"]
-    seen_fingerprints = state["seen_fingerprints"]
-
-    bse_filings = fetch_bse_filings()
-    nse_filings = fetch_nse_filings()
-
-    # Merge & sort strictly EARLIEST timestamp first
-    all_filings = sorted(bse_filings + nse_filings, key=lambda x: x["timestamp"])
-
-    sent_count = 0
-    gemini_calls = 0
-    dedup_skipped = 0
-
-    for item in all_filings:
-        uid = item["unique_id"]
-        if uid in seen_ids:
-            continue
-
-        # Skip stale filings so day-1 runs don't spam old news
-        if item["timestamp"] < min_valid_ts:
-            seen_ids[uid] = now_ts
-            continue
-
-        is_vip = (item["symbol"] in VIP_WATCHLIST) or (item["scrip_code"] in VIP_WATCHLIST)
-        category = detect_category(item["headline"])
-
-        if not is_vip and (not category or is_routine_noise(item["headline"], category)):
-            seen_ids[uid] = now_ts
-            continue
-
-        # Cross-exchange fingerprint: earliest exchange wins & locks it
-        comp_key = normalize_company(item["company"])
-        fingerprint = f"{comp_key}_{category or 'VIP'}"
-
-        if comp_key and fingerprint in seen_fingerprints:
-            seen_ids[uid] = now_ts
-            dedup_skipped += 1
-            continue
-
-        if is_vip:
-            ai_result = {"score": 10, "summary": "VIP Watchlist filing (auto-passed)."}
-        else:
-            if gemini_calls >= MAX_GEMINI_CALLS_PER_RUN:
-                # Leave remaining items unmarked so the next 5-min run picks them up smoothly
-                break
-            if gemini_calls > 0:
-                time.sleep(4.2)  # Stay well inside free-tier RPM
-            ai_result = evaluate_with_gemini(item)
-            gemini_calls += 1
-
-            if ai_result["score"] < MIN_IMPACT_SCORE:
-                seen_ids[uid] = now_ts
-                continue
-
-        if send_telegram_alert(item, ai_result, is_vip, category):
-            seen_ids[uid] = now_ts
-            if comp_key:
-                seen_fingerprints[fingerprint] = now_ts
-            sent_count += 1
-            time.sleep(1.0)
-
-    save_state({"seen_ids": seen_ids, "seen_fingerprints": seen_fingerprints})
-    print(
-        f"Run complete | BSE: {len(bse_filings)} | NSE: {len(nse_filings)} | "
-        f"AI Scored: {gemini_calls} | Cross-Exchange Deduped: {dedup_skipped} | Alerts Sent: {sent_count}"
-    )
-
-
-if __name__ == "__main__":
-    main()
+        "- 8-10: Major concrete catalyst (large order win with clear value, tender buyback, demerger, bonus/split, major capex commissioning, M&A).\n"
+        "- 6-7: Meaningful development
