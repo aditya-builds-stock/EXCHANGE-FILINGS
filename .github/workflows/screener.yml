@@ -2,8 +2,8 @@ name: Dual Exchange Screener (BSE + NSE)
 
 on:
   schedule:
-    # Every 5 minutes, 7:30 AM to 11:25 PM IST, Monday to Saturday
-    - cron: "*/5 2-17 * * 1-6"
+    # Every 2 minutes, 7:30 AM to 11:28 PM IST, Monday to Saturday
+    - cron: "*/2 2-17 * * 1-6"
   workflow_dispatch:
     inputs:
       send_test_ping:
@@ -22,7 +22,7 @@ concurrency:
 jobs:
   run-screener:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 3
 
     steps:
       - name: Checkout repository
@@ -32,12 +32,13 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
-      - name: Run BSE + NSE Earliest-First Screener
+      - name: Run dual-exchange screener
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -45,13 +46,12 @@ jobs:
           SEND_TEST_PING: ${{ inputs.send_test_ping || 'false' }}
         run: python screener.py
 
-      - name: Persist deduplication state
+      - name: Commit & push updated state.json
         run: |
-          git config user.name "screener-bot"
-          git config user.email "bot@users.noreply.github.com"
-          if [ -f state.json ] && { ! git diff --quiet state.json 2>/dev/null || [ -n "$(git ls-files --others --exclude-standard state.json)" ]; }; then
+          if [ -n "$(git status --porcelain state.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add state.json
-            git commit -m "Update dedup state [skip ci]"
-            git pull --rebase || true
-            git push
+            git commit -m "chore: update filing state [skip ci]" || exit 0
+            git push || true
           fi
