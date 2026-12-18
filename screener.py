@@ -206,55 +206,84 @@ def parse_nse_time(dt_str: str) -> float:
 
 def fetch_bse_filings() -> list[dict]:
     today = datetime.now(IST).strftime("%Y%m%d")
+    warmup_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Dest": "document",
+    }
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Referer": "https://www.bseindia.com/corporates/ann.html",
         "Origin": "https://www.bseindia.com",
         "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Sec-Fetch-Site": "same-site",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Dest": "empty",
     }
     filings = []
-    try:
-        with cffi_requests.Session(impersonate="chrome") as session:
-            for page in (1, 2):
-                url = (
-                    f"https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
-                    f"?pageno={page}&strCat=-1&strPrevDate={today}&strScrip=&strSearch=P"
-                    f"&strToDate={today}&strType=C&subcategory=-1"
-                )
-                r = session.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SEC)
-                if r.status_code != 200:
-                    print(f"[BSE] HTTP {r.status_code} on page {page}")
-                    break
-                rows = r.json().get("Table", [])
-                if not rows:
-                    break
-                for row in rows:
-                    news_id = str(row.get("NEWSID", "")).strip()
-                    if not news_id:
-                        continue
-                    company = (row.get("SLONGNAME") or "").strip()
-                    code = str(row.get("SCRIP_CD") or "").strip()
-                    headline = (row.get("NEWSSUB") or row.get("HEADLINE") or "").strip()
-                    more = (row.get("MORE") or "").strip()
-                    att = (row.get("ATTACHMENTNAME") or "").strip()
-                    pdf_url = f"https://www.bseindia.com/xml-data/corpfiling/AttachLive/{att}" if att else ""
-                    ts = parse_bse_time(row.get("NEWS_DT") or row.get("DT_TM") or "")
-                    filings.append({
-                        "exchange": "BSE",
-                        "unique_id": f"BSE_{news_id}",
-                        "company": company,
-                        "code": code,
-                        "headline": f"{headline} {more}".strip(),
-                        "display_headline": headline,
-                        "pdf_url": pdf_url,
-                        "timestamp": ts,
-                        "time_str": datetime.fromtimestamp(ts, IST).strftime("%d %b, %I:%M %p IST"),
-                    })
-                if page == 1:
+    for imp in ("chrome", "chrome124", "safari15_5"):
+        attempt_filings = []
+        got_403 = False
+        try:
+            with cffi_requests.Session(impersonate=imp) as session:
+                try:
+                    session.get("https://www.bseindia.com/", headers=warmup_headers, timeout=REQUEST_TIMEOUT_SEC)
+                    session.get("https://www.bseindia.com/corporates/ann.html", headers=warmup_headers, timeout=REQUEST_TIMEOUT_SEC)
                     time.sleep(0.3)
-        print(f"[BSE] Fetched {len(filings)} filings")
-    except Exception as e:
-        print(f"[BSE] Error: {e}")
+                except Exception as we:
+                    print(f"[BSE] Warmup ({imp}) warning: {we}")
+                for page in (1, 2):
+                    url = (
+                        f"https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
+                        f"?pageno={page}&strCat=-1&strPrevDate={today}&strScrip=&strSearch=P"
+                        f"&strToDate={today}&strType=C&subcategory=-1"
+                    )
+                    r = session.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SEC)
+                    if r.status_code != 200:
+                        snippet = (r.text or "")[:200].replace("\n", " ")
+                        print(f"[BSE] HTTP {r.status_code} ({imp}) on page {page}: {snippet}")
+                        if r.status_code == 403:
+                            got_403 = True
+                        break
+                    rows = r.json().get("Table", [])
+                    if not rows:
+                        break
+                    for row in rows:
+                        news_id = str(row.get("NEWSID", "")).strip()
+                        if not news_id:
+                            continue
+                        company = (row.get("SLONGNAME") or "").strip()
+                        code = str(row.get("SCRIP_CD") or "").strip()
+                        headline = (row.get("NEWSSUB") or row.get("HEADLINE") or "").strip()
+                        more = (row.get("MORE") or "").strip()
+                        att = (row.get("ATTACHMENTNAME") or "").strip()
+                        pdf_url = f"https://www.bseindia.com/xml-data/corpfiling/AttachLive/{att}" if att else ""
+                        ts = parse_bse_time(row.get("NEWS_DT") or row.get("DT_TM") or "")
+                        attempt_filings.append({
+                            "exchange": "BSE",
+                            "unique_id": f"BSE_{news_id}",
+                            "company": company,
+                            "code": code,
+                            "headline": f"{headline} {more}".strip(),
+                            "display_headline": headline,
+                            "pdf_url": pdf_url,
+                            "timestamp": ts,
+                            "time_str": datetime.fromtimestamp(ts, IST).strftime("%d %b, %I:%M %p IST"),
+                        })
+                    if page == 1:
+                        time.sleep(0.3)
+            if attempt_filings:
+                filings = attempt_filings
+                break
+            if not got_403:
+                break
+        except Exception as e:
+            print(f"[BSE] Error ({imp}): {e}")
+    print(f"[BSE] Fetched {len(filings)} filings")
     return filings
 
 
