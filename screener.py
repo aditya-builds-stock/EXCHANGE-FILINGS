@@ -28,7 +28,7 @@ MAX_FILING_AGE_HOURS = 12
 # Protects Gemini free-tier RPM limits on peak filing days
 MAX_GEMINI_CALLS_PER_RUN = 12
 GEMINI_CALL_DELAY_SEC = 1.2
-REQUEST_TIMEOUT_SEC = 8
+REQUEST_TIMEOUT_SEC = 12
 
 GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
@@ -44,6 +44,8 @@ VIP_WATCHLIST = {
 }
 
 # High-impact catalysts grouped by canonical bucket (used for cross-exchange dedup)
+PROTECTED_CATEGORIES = {"BUYBACK", "BONUS_SPLIT", "DELISTING", "M_AND_A"}
+
 CATALYST_GROUPS = {
     "BUYBACK": [
         "buyback",
@@ -80,8 +82,7 @@ CATALYST_GROUPS = {
         "stake sale", "divestment", "slump sale", "open offer", "takeover",
     ],
     "FUNDRAISE": [
-        "qip", "qualified institutional placement", "preferential issue",
-        "rights issue", "fund raising", "fundraising", "ncd",
+        "qip", "preferential issue", "preferential allotment", "rights issue", "ncd",
     ],
     "EARNINGS": [
         "financial results", "quarterly results", "audited results",
@@ -89,42 +90,49 @@ CATALYST_GROUPS = {
     ],
 }
 
-# Routine corporate noise to drop immediately before hitting Gemini
+# Routine corporate noise dropped immediately unless from VIP_WATCHLIST or in PROTECTED_CATEGORIES
 NOISE_PHRASES = [
     "trading window",
     "closure of trading window",
+    "newspaper advertisement",
+    "newspaper publication",
+    "loss of share certificate",
+    "duplicate share certificate",
     "investor meet",
     "analyst meet",
     "earnings call",
     "conference call",
-    "newspaper publication",
-    "newspaper advertisement",
-    "loss of share certificate",
-    "duplicate share certificate",
-    "reconciliation of share capital",
-    "compliance certificate",
-    "statement of investor complaints",
-    "corporate governance",
-    "shareholding pattern",
-    "change in registered office",
-    "intimation of schedule of analyst",
-    "credit rating",
+    "transcript",
+    "audio recording",
+    "investor presentation",
+    "postal ballot",
+    "e-voting",
+    "evoting",
+    "scrutinizer",
     "agm",
     "egm",
-    "postal ballot",
-    "scrutinizer",
-    "e-voting",
+    "annual general meeting",
+    "reconciliation of share capital",
+    "certificate under regulation 74(5)",
+    "regulation 74(5)",
+    "regulation 30(5)",
+    "statement of deviation",
     "book closure",
     "record date",
+    "demat",
+    "kyc",
+    "credit rating",
     "esop",
-    "allotment of shares under",
+    "allotment of shares under esop",
+    "change in rta",
+    "registrar and share transfer agent",
+    "compliance certificate",
+    "corporate governance report",
+    "shareholding pattern",
+    "grievance redressal",
 ]
 
-# Protected categories bypass Gemini for instant alerts
-PROTECTED_CATEGORIES = {"BUYBACK", "BONUS_SPLIT", "DELISTING", "M_AND_A"}
 
-
-# ================= STATE & HELPERS =================
 def load_state(now_ts: float) -> dict:
     cutoff = now_ts - (DEDUP_WINDOW_HOURS * 3600)
     default_state = {"seen_ids": {}, "seen_fingerprints": {}}
@@ -151,9 +159,9 @@ def save_state(state: dict) -> None:
 
 def normalize_company(name: str) -> str:
     s = name.lower()
-    s = re.sub(r"\b(limited|ltd|pvt|private|india|industries|enterprises|corp|corporation)\b", "", s)
+    s = re.sub(r"\b(limited|ltd|pvt|private)\b", "", s)
     s = re.sub(r"[^a-z0-9]", "", s)
-    return s[:24]
+    return s
 
 
 def detect_category(text: str) -> str | None:
@@ -165,75 +173,89 @@ def detect_category(text: str) -> str | None:
     return None
 
 
-def is_routine_noise(text: str) -> bool:
+def is_routine_noise(text: str, category: str | None = None) -> bool:
+    if category in PROTECTED_CATEGORIES:
+        return False
     t = text.lower()
-    return any(phrase in t for phrase in NOISE_PHRASES)
+    return any(p in t for p in NOISE_PHRASES)
 
 
 def parse_bse_time(dt_str: str) -> float:
-    for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%d/%m/%Y %H:%M:%S"):
+    if not dt_str:
+        return time.time()
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%d-%m-%Y %H:%M:%S"):
         try:
             dt = datetime.strptime(dt_str[:26], fmt).replace(tzinfo=IST)
             return dt.timestamp()
-        except Exception:
+        except ValueError:
             continue
     return time.time()
 
 
 def parse_nse_time(dt_str: str) -> float:
-    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M"):
+    if not dt_str:
+        return time.time()
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
         try:
             dt = datetime.strptime(dt_str.strip(), fmt).replace(tzinfo=IST)
             return dt.timestamp()
-        except Exception:
+        except ValueError:
             continue
     return time.time()
 
 
-# ================= EXCHANGE FETCHERS =================
 def fetch_bse_filings() -> list[dict]:
     today = datetime.now(IST).strftime("%Y%m%d")
-    url = (
-        "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
-        f"?pageno=1&strCat=-1&strPrevDate={today}&strScrip=&strSearch=P&strToDate={today}&strType=C&subcategory=-1"
-    )
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Referer": "https://www.bseindia.com/",
+        "Referer": "https://www.bseindia.com/corporates/ann.html",
         "Origin": "https://www.bseindia.com",
         "Accept": "application/json, text/plain, */*",
     }
+    filings = []
     try:
-        r = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SEC)
-        r.raise_for_status()
-        rows = r.json().get("Table", [])
-        filings = []
-        for row in rows:
-            news_id = str(row.get("NEWSID", "")).strip()
-            if not news_id:
-                continue
-            scrip = str(row.get("SCRIP_CD", "")).strip()
-            company = str(row.get("SLONGNAME", "")).strip() or scrip
-            headline = str(row.get("NEWSSUB", "") or row.get("HEADLINE", "")).strip()
-            att = str(row.get("ATTACHMENTNAME", "")).strip()
-            pdf_url = f"https://www.bseindia.com/xml-data/corpfiling/AttachLive/{att}" if att else ""
-            dt_str = str(row.get("NEWS_DT", "") or row.get("DT_TM", "")).strip()
-            ts = parse_bse_time(dt_str)
-            filings.append({
-                "unique_id": f"BSE:{news_id}",
-                "exchange": "BSE",
-                "code": scrip,
-                "company": company,
-                "headline": headline,
-                "pdf_url": pdf_url,
-                "timestamp": ts,
-                "ist_time": datetime.fromtimestamp(ts, IST).strftime("%d-%b %H:%M"),
-            })
+        with cffi_requests.Session(impersonate="chrome") as session:
+            for page in (1, 2):
+                url = (
+                    f"https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
+                    f"?pageno={page}&strCat=-1&strPrevDate={today}&strScrip=&strSearch=P"
+                    f"&strToDate={today}&strType=C&subcategory=-1"
+                )
+                r = session.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SEC)
+                if r.status_code != 200:
+                    print(f"[BSE] HTTP {r.status_code} on page {page}")
+                    break
+                rows = r.json().get("Table", [])
+                if not rows:
+                    break
+                for row in rows:
+                    news_id = str(row.get("NEWSID", "")).strip()
+                    if not news_id:
+                        continue
+                    company = (row.get("SLONGNAME") or "").strip()
+                    code = str(row.get("SCRIP_CD") or "").strip()
+                    headline = (row.get("NEWSSUB") or row.get("HEADLINE") or "").strip()
+                    more = (row.get("MORE") or "").strip()
+                    att = (row.get("ATTACHMENTNAME") or "").strip()
+                    pdf_url = f"https://www.bseindia.com/xml-data/corpfiling/AttachLive/{att}" if att else ""
+                    ts = parse_bse_time(row.get("NEWS_DT") or row.get("DT_TM") or "")
+                    filings.append({
+                        "exchange": "BSE",
+                        "unique_id": f"BSE_{news_id}",
+                        "company": company,
+                        "code": code,
+                        "headline": f"{headline} {more}".strip(),
+                        "display_headline": headline,
+                        "pdf_url": pdf_url,
+                        "timestamp": ts,
+                        "time_str": datetime.fromtimestamp(ts, IST).strftime("%d %b, %I:%M %p IST"),
+                    })
+                if page == 1:
+                    time.sleep(0.3)
         print(f"[BSE] Fetched {len(filings)} filings")
-        return filings
     except Exception as e:
-        print(f"[BSE] Fetch error: {e}")
-        return []
+        print(f"[BSE] Error: {e}")
+    return filings
 
 
 def fetch_nse_filings() -> list[dict]:
@@ -244,57 +266,71 @@ def fetch_nse_filings() -> list[dict]:
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": "https://www.nseindia.com/companies-listing/corporate-filings-announcements",
     }
-    try:
-        session = cffi_requests.Session(impersonate="chrome124")
-        session.get("https://www.nseindia.com/", headers=headers, timeout=REQUEST_TIMEOUT_SEC)
-        r = session.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SEC)
-        r.raise_for_status()
-        rows = r.json()
-        if not isinstance(rows, list):
-            print("[NSE] Unexpected response format")
-            return []
-        filings = []
-        for row in rows[:80]:
-            seq_id = str(row.get("seq_id") or row.get("attchmntFile") or "").strip()
-            if not seq_id:
-                continue
-            symbol = str(row.get("symbol", "")).strip().upper()
-            company = str(row.get("sm_name", "")).strip() or symbol
-            desc = str(row.get("desc", "")).strip()
-            att_text = str(row.get("attchmntText", "")).strip()
-            headline = f"{desc} - {att_text}".strip(" -")
-            pdf_url = str(row.get("attchmntFile", "")).strip()
-            dt_str = str(row.get("an_dt") or row.get("sort_date") or "").strip()
-            ts = parse_nse_time(dt_str)
-            filings.append({
-                "unique_id": f"NSE:{seq_id}",
-                "exchange": "NSE",
-                "code": symbol,
-                "company": company,
-                "headline": headline,
-                "pdf_url": pdf_url,
-                "timestamp": ts,
-                "ist_time": datetime.fromtimestamp(ts, IST).strftime("%d-%b %H:%M"),
-            })
-        print(f"[NSE] Fetched {len(filings)} filings")
-        return filings
-    except Exception as e:
-        print(f"[NSE] Fetch error: {e}")
-        return []
+    for attempt in range(2):
+        try:
+            with cffi_requests.Session(impersonate="chrome") as session:
+                session.get("https://www.nseindia.com/", headers=headers, timeout=REQUEST_TIMEOUT_SEC)
+                time.sleep(1.0)
+                session.get(
+                    "https://www.nseindia.com/companies-listing/corporate-filings-announcements",
+                    headers=headers,
+                    timeout=REQUEST_TIMEOUT_SEC,
+                )
+                time.sleep(0.5)
+                r = session.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SEC)
+                if r.status_code != 200:
+                    print(f"[NSE] HTTP {r.status_code} (attempt {attempt + 1})")
+                    if attempt == 0:
+                        time.sleep(2)
+                    continue
+                rows = r.json()
+                filings = []
+                for row in rows:
+                    seq_id = str(row.get("seq_id") or "").strip()
+                    if not seq_id:
+                        continue
+                    company = (row.get("sm_name") or "").strip()
+                    symbol = (row.get("symbol") or "").strip().upper()
+                    desc = (row.get("desc") or "").strip()
+                    att_text = (row.get("attchmntText") or "").strip()
+                    att_file = (row.get("attchmntFile") or "").strip()
+                    ts = parse_nse_time(row.get("an_dt") or "")
+                    filings.append({
+                        "exchange": "NSE",
+                        "unique_id": f"NSE_{seq_id}",
+                        "company": company,
+                        "code": symbol,
+                        "headline": f"{desc} {att_text}".strip(),
+                        "display_headline": desc or att_text[:140],
+                        "pdf_url": att_file,
+                        "timestamp": ts,
+                        "time_str": datetime.fromtimestamp(ts, IST).strftime("%d %b, %I:%M %p IST"),
+                    })
+                print(f"[NSE] Fetched {len(filings)} filings")
+                return filings
+        except Exception as e:
+            print(f"[NSE] Error (attempt {attempt + 1}): {e}")
+            if attempt == 0:
+                time.sleep(2)
+    return []
 
 
-# ================= GEMINI SCORER =================
-def evaluate_with_gemini(item: dict) -> dict | None:
-    prompt = f"""You are an Indian equity market analyst screening corporate filings for high-impact stock catalysts.
-Evaluate this filing:
-Company: {item['company']} ({item['exchange']}: {item['code']})
-Headline: {item['headline']}
+def evaluate_with_gemini(filing: dict, category: str | None) -> dict | None:
+    prompt = f"""You are a sharp Indian equities analyst screening live BSE/NSE filings.
+Evaluate this corporate announcement for immediate stock-price catalyst potential:
 
-Return ONLY a valid JSON object with these exact keys:
-- "impact_score": integer 1 to 10 (10 = massive positive/negative catalyst like major order win vs market cap, buyback, bonus, USFDA approval, major M&A; 1-4 = routine/immaterial)
-- "action": one of "BULLISH", "BEARISH", "WATCH", "IGNORE"
-- "summary": concise 1-2 sentence summary (max 200 chars) of why it matters or doesn't.
-"""
+Company: {filing['company']} ({filing['code']})
+Exchange: {filing['exchange']}
+Matched Category: {category or 'VIP_WATCHLIST'}
+Headline/Details: {filing['headline'][:900]}
+
+Respond ONLY with valid JSON (no markdown fences):
+{{
+  "impact_score": <integer 1-10 where 8-10 = major catalyst like large order win vs market cap, M&A, USFDA approval, buyback, bonus/split; 6-7 = meaningful positive/negative update; 1-5 = minor/routine>,
+  "action": "<BULLISH | BEARISH | WATCH>",
+  "summary": "<1-2 crisp sentences with key numbers/rupee values/counterparty if mentioned>"
+}}"""
+
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -302,209 +338,175 @@ Return ONLY a valid JSON object with these exact keys:
             "responseMimeType": "application/json",
         },
     }
+
     for model in GEMINI_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
         try:
-            r = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT_SEC)
+            r = requests.post(url, json=payload, timeout=max(REQUEST_TIMEOUT_SEC, 15))
             if r.status_code == 429:
-                print(f"[Gemini] 429 rate limit on {model}, trying fallback...")
+                print(f"[GEMINI] 429 rate-limited on {model}, trying fallback...")
+                time.sleep(0.5)
                 continue
             if r.status_code != 200:
-                print(f"[Gemini] {model} HTTP {r.status_code}: {r.text[:120]}")
+                print(f"[GEMINI] {model} HTTP {r.status_code}: {r.text[:160]}")
                 continue
             data = r.json()
-            raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+            raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text).strip()
             parsed = json.loads(raw_text)
             return {
                 "impact_score": int(parsed.get("impact_score", 0)),
                 "action": str(parsed.get("action", "WATCH")).upper(),
-                "summary": str(parsed.get("summary", item["headline"][:180])),
+                "summary": str(parsed.get("summary", filing["display_headline"])),
+                "model": model,
             }
         except Exception as e:
-            print(f"[Gemini] {model} error: {e}")
+            print(f"[GEMINI] Error on {model}: {e}")
             continue
     return None
 
 
-# ================= TELEGRAM ALERT =================
-def send_telegram_alert(
-    item: dict,
-    eval_result: dict,
-    category: str,
-    is_vip: bool = False,
-    is_protected: bool = False,
-) -> bool:
-    company = html.escape(item["company"])
-    exchange = html.escape(item["exchange"])
-    code = html.escape(item["code"])
-    ist_time = html.escape(item["ist_time"])
-    headline = html.escape(item["headline"][:260])
-    summary = html.escape(eval_result.get("summary", "")[:240])
-    action = html.escape(str(eval_result.get("action", "WATCH")).upper())
-    score = int(eval_result.get("impact_score", 0))
-    cat_label = html.escape(category or "CATALYST")
-
-    if is_vip:
-        badge = f"🚨 <b>VIP WATCHLIST • {cat_label}</b>"
-    elif is_protected:
-        badge = f"⚡ <b>INSTANT ALERT • {cat_label}</b>"
-    else:
-        badge = f"🔥 <b>CATALYST • {cat_label}</b>"
-
-    lines = [
-        badge,
-        f"🏢 <b>{company}</b>  <code>{exchange}:{code}</code>",
-        f"🎯 <b>Action:</b> <code>{action}</code>  |  <b>Score:</b> <b>{score}/10</b>",
-        f"🕒 <b>Time:</b> {ist_time} IST",
-        f"📝 <b>Summary:</b> {summary}",
-    ]
-    if headline and headline.lower() != summary.lower():
-        lines.append(f"📰 <i>{headline}</i>")
-    if item.get("pdf_url"):
-        pdf_url = html.escape(item["pdf_url"], quote=True)
-        lines.append(f'📄 <a href="{pdf_url}">View Official Filing (PDF)</a>')
-
-    msg = "\n".join(lines)
+def send_telegram_alert(filing: dict, category: str | None, ai_result: dict | None, is_vip: bool) -> bool:
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": msg,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
+    company = html.escape(filing["company"])
+    code = html.escape(filing["code"])
+    exchange = html.escape(filing["exchange"])
+    headline = html.escape(filing["display_headline"][:220])
+    time_str = html.escape(filing["time_str"])
 
-    for attempt in range(2):
-        try:
-            r = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT_SEC)
-            if r.status_code == 200:
-                return True
-            print(f"[Telegram] HTTP {r.status_code}: {r.text[:140]}")
-            if r.status_code in (429, 500, 502, 503, 504) and attempt == 0:
-                time.sleep(1.0)
-                continue
-            return False
-        except requests.RequestException as e:
-            print(f"[Telegram] Request error (attempt {attempt + 1}): {e}")
-            if attempt == 0:
-                time.sleep(1.0)
-                continue
-            return False
+    if ai_result:
+        score = ai_result["impact_score"]
+        action = html.escape(ai_result["action"])
+        summary = html.escape(ai_result["summary"])
+        badge = "🚨 <b>VIP</b> | " if is_vip else ""
+        emoji = "🟢" if action == "BULLISH" else ("🔴" if action == "BEARISH" else "🟡")
+        header = f"{badge}{emoji} <b>{company}</b> ({code}) | {exchange}"
+        meta = f"<b>Score:</b> {score}/10 | <b>Bias:</b> {action} | <b>Tag:</b> {html.escape(category or 'VIP')}"
+        body = f"<b>AI Take:</b> {summary}\n<b>Filing:</b> {headline}"
+    else:
+        badge = "🚨 <b>VIP WATCHLIST ALERT</b>" if is_vip else "⚡ <b>HIGH-SIGNAL FILING</b>"
+        header = f"{badge}\n<b>{company}</b> ({code}) | {exchange}"
+        meta = f"<b>Tag:</b> {html.escape(category or 'VIP')}"
+        body = f"<b>Filing:</b> {headline}"
+
+    link_line = f"\n📄 <a href=\"{html.escape(filing['pdf_url'])}\">Open Official PDF</a>" if filing["pdf_url"] else ""
+    text = f"{header}\n{meta}\n🕒 {time_str}\n\n{body}{link_line}"
+
+    try:
+        r = requests.post(
+            url,
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=REQUEST_TIMEOUT_SEC,
+        )
+        if r.status_code == 200:
+            return True
+        print(f"[TELEGRAM] HTTP {r.status_code}: {r.text[:160]}")
+    except Exception as e:
+        print(f"[TELEGRAM] Error: {e}")
     return False
 
 
-# ================= MAIN =================
+def send_test_ping(bse_count: int, nse_count: int) -> None:
+    if os.environ.get("SEND_TEST_PING", "").lower() != "true":
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    msg = (
+        f"✅ <b>Exchange Filings Screener Test Ping</b>\n"
+        f"BSE fetched: {bse_count} | NSE fetched: {nse_count}\n"
+        f"Time: {datetime.now(IST).strftime('%d %b %Y, %I:%M %p IST')}"
+    )
+    try:
+        requests.post(
+            url,
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "HTML"},
+            timeout=REQUEST_TIMEOUT_SEC,
+        )
+    except Exception as e:
+        print(f"[PING] Error: {e}")
+
+
 def main() -> None:
-    if os.environ.get("TELEGRAM_TEST_PING", "").strip().lower() in ("1", "true", "yes"):
-        try:
-            ping = requests.post(
-                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-                json={
-                    "chat_id": TELEGRAM_CHAT_ID,
-                    "text": "✅ Dual-Exchange Screener (BSE + NSE) is live and connected!",
-                },
-                timeout=REQUEST_TIMEOUT_SEC,
-            )
-            print(f"[Telegram Test Ping] HTTP {ping.status_code}: {ping.text[:140]}")
-        except Exception as e:
-            print(f"[Telegram Test Ping] Error: {e}")
-
     now_ts = time.time()
-    min_valid_ts = now_ts - (MAX_FILING_AGE_HOURS * 3600)
-
+    print(f"=== Run started at {datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S IST')} ===")
     state = load_state(now_ts)
     seen_ids = state["seen_ids"]
-    seen_fingerprints = state["seen_fingerprints"]
+    seen_fps = state["seen_fingerprints"]
+    age_cutoff = now_ts - (MAX_FILING_AGE_HOURS * 3600)
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        bse_future = executor.submit(fetch_bse_filings)
-        nse_future = executor.submit(fetch_nse_filings)
+    # Fetch BSE and NSE concurrently to cut run latency in half
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        bse_future = pool.submit(fetch_bse_filings)
+        nse_future = pool.submit(fetch_nse_filings)
         bse_filings = bse_future.result()
         nse_filings = nse_future.result()
 
-    # Sort newest-first so breaking news is never stuck behind older filings
-    all_filings = sorted(bse_filings + nse_filings, key=lambda x: x["timestamp"], reverse=True)
+    send_test_ping(len(bse_filings), len(nse_filings))
 
-    sent_count = 0
-    instant_count = 0
+    all_filings = bse_filings + nse_filings
+    # Sort newest-first so breaking news is never stuck behind older filings
+    all_filings.sort(key=lambda x: x["timestamp"], reverse=True)
+
     gemini_calls = 0
-    dedup_skipped = 0
-    ai_queue = []
+    alerts_sent = 0
 
     for item in all_filings:
         uid = item["unique_id"]
         if uid in seen_ids:
             continue
-        if item["timestamp"] < min_valid_ts:
-            continue
 
-        is_vip = item["code"] in VIP_WATCHLIST
-        if not is_vip and is_routine_noise(item["headline"]):
+        # Drop stale filings so a first run or state reset doesn't spam old news
+        if item["timestamp"] < age_cutoff:
             seen_ids[uid] = now_ts
             continue
 
+        is_vip = item["code"] in VIP_WATCHLIST
         category = detect_category(item["headline"])
+
+        if not is_vip and is_routine_noise(item["headline"], category):
+            seen_ids[uid] = now_ts
+            continue
+
         if not is_vip and not category:
             seen_ids[uid] = now_ts
             continue
 
-        fp = f"{normalize_company(item['company'])}|{category or 'VIP'}"
-        if fp in seen_fingerprints:
-            dedup_skipped += 1
+        comp_key = normalize_company(item["company"])
+        fp = f"{comp_key}_{category or 'VIP'}" if comp_key else ""
+        if fp and fp in seen_fps:
             seen_ids[uid] = now_ts
             continue
 
-        is_protected = category in PROTECTED_CATEGORIES
-        if is_vip or is_protected:
-            eval_result = {
-                "impact_score": 10 if is_vip else 9,
-                "action": "VIP" if is_vip else "CATALYST",
-                "summary": item["headline"][:220],
-            }
-            if send_telegram_alert(
-                item,
-                eval_result,
-                category or "VIP",
-                is_vip=is_vip,
-                is_protected=is_protected,
-            ):
-                sent_count += 1
-                instant_count += 1
-                seen_ids[uid] = now_ts
-                seen_fingerprints[fp] = now_ts
-        else:
-            ai_queue.append((item, category, fp))
+        ai_result = None
+        if gemini_calls < MAX_GEMINI_CALLS_PER_RUN:
+            if gemini_calls > 0:
+                time.sleep(GEMINI_CALL_DELAY_SEC)
+            ai_result = evaluate_with_gemini(item, category)
+            gemini_calls += 1
 
-    for idx, (item, category, fp) in enumerate(ai_queue):
-        if gemini_calls >= MAX_GEMINI_CALLS_PER_RUN:
-            print(f"[Main] Reached MAX_GEMINI_CALLS_PER_RUN ({MAX_GEMINI_CALLS_PER_RUN}); stopping AI eval.")
-            break
+        should_alert = False
+        if is_vip:
+            should_alert = True
+        elif ai_result and ai_result["impact_score"] >= MIN_IMPACT_SCORE:
+            should_alert = True
+        elif ai_result is None and category in PROTECTED_CATEGORIES:
+            # Fail-open only for critical corporate actions if Gemini is unavailable
+            should_alert = True
 
-        uid = item["unique_id"]
-        if fp in seen_fingerprints:
-            dedup_skipped += 1
-            seen_ids[uid] = now_ts
-            continue
+        if should_alert:
+            if send_telegram_alert(item, category, ai_result, is_vip):
+                alerts_sent += 1
 
-        eval_result = evaluate_with_gemini(item)
-        gemini_calls += 1
-
-        if eval_result:
-            score = eval_result["impact_score"]
-            action = eval_result["action"]
-            if score >= MIN_IMPACT_SCORE and action != "IGNORE":
-                if send_telegram_alert(item, eval_result, category):
-                    sent_count += 1
-                    seen_fingerprints[fp] = now_ts
-            seen_ids[uid] = now_ts
-
-        if idx + 1 < len(ai_queue) and gemini_calls < MAX_GEMINI_CALLS_PER_RUN:
-            time.sleep(GEMINI_CALL_DELAY_SEC)
+        seen_ids[uid] = now_ts
+        if fp:
+            seen_fps[fp] = now_ts
 
     save_state(state)
-    print(
-        f"[Done] Sent={sent_count} (Instant={instant_count}), "
-        f"GeminiCalls={gemini_calls}, DedupSkipped={dedup_skipped}"
-    )
+    print(f"=== Run complete | Gemini calls: {gemini_calls} | Alerts sent: {alerts_sent} ===")
 
 
 if __name__ == "__main__":
