@@ -15,14 +15,19 @@ IST = timezone(timedelta(hours=5, minutes=30))
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
-RUN_MINUTES = int(os.environ.get("RUN_MINUTES", "178"))
-BSE_POLL_SECONDS = float(os.environ.get("BSE_POLL_SECONDS", "3.0"))
-NSE_POLL_SECONDS = float(os.environ.get("NSE_POLL_SECONDS", "5.0"))
+MODE = os.environ.get("MODE", "live").strip().lower()  # "live" or "sweep"
+RUN_MINUTES = int(os.environ.get("RUN_MINUTES", "299"))
+BSE_POLL_SECONDS = float(os.environ.get("BSE_POLL_SECONDS", "1.5"))
+NSE_POLL_SECONDS = float(os.environ.get("NSE_POLL_SECONDS", "3.5"))
+
+# Default lookback: 10 min in live mode (covers 11 AM handoff), 3 hours in evening sweep mode
+DEFAULT_MAX_AGE = 10800 if MODE == "sweep" else 600
+MAX_AGE_SECONDS = int(os.environ.get("MAX_AGE_SECONDS", str(DEFAULT_MAX_AGE)))
 
 STATE_FILE = "state.json"
 DEDUP_WINDOW_SECONDS = 48 * 3600       # 48-hour cross-exchange dedup window
-MAX_LIVE_AGE_SECONDS = 600             # Ignore filings older than 10 min on cold start
-NSE_COOKIE_TTL_SECONDS = 720           # Proactively refresh NSE cookies every 12 min
+NSE_COOKIE_TTL_SECONDS = 720           # Refresh NSE cookies every 12 min
+SWEEP_MAX_BSE_PAGES = 5                # Paginate deeper during 2-hour evening sweeps
 
 # Add stock symbols or company name fragments (UPPERCASE) to bypass keyword filter
 VIP_WATCHLIST = {
@@ -75,13 +80,31 @@ CATEGORY_BADGE = {
     "VIP": "⭐ VIP WATCHLIST",
 }
 
+BSE_URL = "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
+BSE_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://www.bseindia.com/",
+    "Origin": "https://www.bseindia.com",
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "Pragma": "no-cache",
+}
+
+NSE_API_URL = "https://www.nseindia.com/api/corporate-announcements?index=equities"
+NSE_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.nseindia.com/companies-listing/corporate-filings-announcements",
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "Pragma": "no-cache",
+}
+
 # ================= SHARED STATE =================
 stop_event = threading.Event()
 state_lock = threading.Lock()
 alert_queue: queue.Queue = queue.Queue()
 
-seen_ids: dict[str, float] = {}        # {"bse:12345": epoch_ts}
-seen_dedup: dict[str, float] = {}      # {"himadrispecia|ORDER": epoch_ts}
+seen_ids: dict[str, float] = {}
+seen_dedup: dict[str, float] = {}
 
 
 def now_ist() -> datetime:
@@ -147,7 +170,6 @@ def match_filing(company: str, symbol: str, text: str) -> str | None:
 
 
 def claim_if_new(raw_id: str, company: str, category: str) -> bool:
-    """Thread-safe atomic check & mark. Returns True only for the first exchange to report."""
     now_ts = time.time()
     dedup_key = f"{normalize_company(company)}|{category}"
     with state_lock:
@@ -194,27 +216,26 @@ def process_candidate(
     subject: str,
     pdf_url: str,
     filing_dt: datetime | None,
-) -> None:
-    # Fast lock-free pre-check on raw ID
+) -> str:
+    """Returns 'seen', 'stale', 'ignored', or 'queued'."""
     if raw_id in seen_ids:
-        return
+        return "seen"
 
-    # Skip stale filings on cold start (still mark seen so we never re-check)
     if filing_dt is not None:
         age_sec = (now_ist() - filing_dt).total_seconds()
-        if age_sec > MAX_LIVE_AGE_SECONDS:
+        if age_sec > MAX_AGE_SECONDS:
             with state_lock:
                 seen_ids[raw_id] = time.time()
-            return
+            return "stale"
 
     category = match_filing(company, symbol, subject)
     if not category:
         with state_lock:
             seen_ids[raw_id] = time.time()
-        return
+        return "ignored"
 
     if not claim_if_new(raw_id, company, category):
-        return
+        return "seen"
 
     alert_queue.put(
         {
@@ -228,121 +249,140 @@ def process_candidate(
             "detected_dt": now_ist(),
         }
     )
+    return "queued"
 
 
-# ================= WORKER 1: BSE FAST LANE =================
-def bse_worker() -> None:
-    session = cf_requests.Session(impersonate="chrome")
-    headers = {
-        "Accept": "application/json, text/plain, */*",
-        "Referer": "https://www.bseindia.com/",
-        "Origin": "https://www.bseindia.com",
-        "Cache-Control": "no-cache, no-store, must-revalidate",
-        "Pragma": "no-cache",
+def handle_bse_rows(rows: list[dict]) -> bool:
+    """Processes BSE rows. Returns True if we hit stale filings (safe to stop paginating)."""
+    hit_stale = False
+    for row in rows:
+        news_id = str(row.get("NEWSID", "")).strip()
+        if not news_id:
+            continue
+        company = (row.get("SLONGNAME") or "Unknown").strip()
+        scrip = str(row.get("SCRIP_CD") or "").strip()
+        headline = (row.get("HEADLINE") or "").strip()
+        newssub = (row.get("NEWSSUB") or "").strip()
+        subject = (
+            f"{newssub} — {headline}"
+            if headline and headline not in newssub
+            else (newssub or headline)
+        )
+        att = (row.get("ATTACHMENTNAME") or "").strip()
+        pdf_url = (
+            f"https://www.bseindia.com/xml-data/corpfiling/AttachLive/{att}"
+            if att
+            else ""
+        )
+        filing_dt = parse_bse_time(row.get("NEWS_DT") or row.get("DT_TM") or "")
+        status = process_candidate(
+            "BSE", f"bse:{news_id}", company, scrip, subject, pdf_url, filing_dt
+        )
+        if status == "stale":
+            hit_stale = True
+    return hit_stale
+
+
+def handle_nse_rows(rows: list[dict]) -> None:
+    for row in rows:
+        seq_id = str(row.get("seq_id") or row.get("an_dt") or "").strip()
+        symbol = (row.get("symbol") or "").strip()
+        if not seq_id:
+            continue
+        company = (row.get("sm_name") or symbol or "Unknown").strip()
+        desc = (row.get("desc") or "").strip()
+        att_text = (row.get("attchmntText") or "").strip()
+        subject = (
+            f"{desc} — {att_text}"
+            if att_text and att_text != desc
+            else (desc or att_text)
+        )
+        pdf_url = (row.get("attchmntFile") or "").strip()
+        filing_dt = parse_nse_time(row.get("sort_date") or row.get("an_dt") or "")
+        process_candidate(
+            "NSE", f"nse:{symbol}:{seq_id}", company, symbol, subject, pdf_url, filing_dt
+        )
+
+
+def bse_params(page: int) -> dict:
+    today = now_ist().strftime("%Y%m%d")
+    return {
+        "pageno": str(page),
+        "strCat": "-1",
+        "strPrevDate": today,
+        "strScrip": "",
+        "strSearch": "P",
+        "strToDate": today,
+        "strType": "C",
+        "subcategory": "-1",
     }
-    url = "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
-    print("[BSE] Worker started.")
+
+
+def warmup_nse(session: cf_requests.Session) -> bool:
+    try:
+        session.get("https://www.nseindia.com/", headers={"Accept": "text/html"}, timeout=6.0)
+        session.get(
+            "https://www.nseindia.com/companies-listing/corporate-filings-announcements",
+            headers={"Accept": "text/html"},
+            timeout=6.0,
+        )
+        return True
+    except Exception as e:
+        print(f"[NSE] Cookie warmup failed: {e}")
+        return False
+
+
+# ================= LIVE MODE WORKERS =================
+def bse_live_worker() -> None:
+    session = cf_requests.Session(impersonate="chrome")
+    backoff = BSE_POLL_SECONDS
+    print(f"[BSE] Live worker started (every {BSE_POLL_SECONDS}s).")
 
     while not stop_event.is_set():
         loop_start = time.monotonic()
         try:
-            today = now_ist().strftime("%Y%m%d")
-            params = {
-                "pageno": "1",
-                "strCat": "-1",
-                "strPrevDate": today,
-                "strScrip": "",
-                "strSearch": "P",
-                "strToDate": today,
-                "strType": "C",
-                "subcategory": "-1",
-            }
-            resp = session.get(url, params=params, headers=headers, timeout=4.0)
+            resp = session.get(BSE_URL, params=bse_params(1), headers=BSE_HEADERS, timeout=4.0)
             if resp.status_code == 200:
+                backoff = BSE_POLL_SECONDS
                 rows = resp.json().get("Table") or []
-                for row in rows[:30]:
-                    news_id = str(row.get("NEWSID", "")).strip()
-                    if not news_id:
-                        continue
-                    company = (row.get("SLONGNAME") or "Unknown").strip()
-                    scrip = str(row.get("SCRIP_CD") or "").strip()
-                    headline = (row.get("HEADLINE") or "").strip()
-                    newssub = (row.get("NEWSSUB") or "").strip()
-                    subject = f"{newssub} — {headline}" if headline and headline not in newssub else (newssub or headline)
-                    att = (row.get("ATTACHMENTNAME") or "").strip()
-                    pdf_url = f"https://www.bseindia.com/xml-data/corpfiling/AttachLive/{att}" if att else ""
-                    filing_dt = parse_bse_time(row.get("NEWS_DT") or row.get("DT_TM") or "")
-                    process_candidate("BSE", f"bse:{news_id}", company, scrip, subject, pdf_url, filing_dt)
+                handle_bse_rows(rows[:30])
             else:
-                print(f"[BSE] HTTP {resp.status_code}")
+                print(f"[BSE] HTTP {resp.status_code} — backing off briefly.")
+                backoff = min(backoff * 1.5, 15.0)
         except Exception as e:
             print(f"[BSE] Poll error: {e}")
+            backoff = min(backoff * 1.5, 15.0)
 
         elapsed = time.monotonic() - loop_start
-        wait_time = max(0.2, BSE_POLL_SECONDS - elapsed)
-        stop_event.wait(wait_time)
+        stop_event.wait(max(0.15, backoff - elapsed))
 
     session.close()
 
 
-# ================= WORKER 2: NSE PARALLEL LANE =================
-def nse_worker() -> None:
+def nse_live_worker() -> None:
     session = cf_requests.Session(impersonate="chrome")
-    base_headers = {
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Referer": "https://www.nseindia.com/companies-listing/corporate-filings-announcements",
-        "Cache-Control": "no-cache, no-store, must-revalidate",
-        "Pragma": "no-cache",
-    }
-    api_url = "https://www.nseindia.com/api/corporate-announcements?index=equities"
-    last_cookie_refresh = 0.0
     backoff = NSE_POLL_SECONDS
-
-    def refresh_cookies() -> bool:
-        nonlocal last_cookie_refresh
-        try:
-            session.get("https://www.nseindia.com/", headers={"Accept": "text/html"}, timeout=6.0)
-            session.get(
-                "https://www.nseindia.com/companies-listing/corporate-filings-announcements",
-                headers={"Accept": "text/html"},
-                timeout=6.0,
-            )
-            last_cookie_refresh = time.monotonic()
-            return True
-        except Exception as e:
-            print(f"[NSE] Cookie warmup failed: {e}")
-            return False
-
-    print("[NSE] Worker started.")
-    refresh_cookies()
+    print(f"[NSE] Live worker started (every {NSE_POLL_SECONDS}s).")
+    warmup_nse(session)
+    last_cookie_refresh = time.monotonic()
 
     while not stop_event.is_set():
         loop_start = time.monotonic()
         if time.monotonic() - last_cookie_refresh > NSE_COOKIE_TTL_SECONDS:
-            refresh_cookies()
+            warmup_nse(session)
+            last_cookie_refresh = time.monotonic()
 
         try:
-            resp = session.get(api_url, headers=base_headers, timeout=5.0)
+            resp = session.get(NSE_API_URL, headers=NSE_HEADERS, timeout=5.0)
             if resp.status_code == 200:
                 backoff = NSE_POLL_SECONDS
                 rows = resp.json()
                 if isinstance(rows, list):
-                    for row in rows[:30]:
-                        seq_id = str(row.get("seq_id") or row.get("an_dt") or "").strip()
-                        symbol = (row.get("symbol") or "").strip()
-                        if not seq_id:
-                            continue
-                        company = (row.get("sm_name") or symbol or "Unknown").strip()
-                        desc = (row.get("desc") or "").strip()
-                        att_text = (row.get("attchmntText") or "").strip()
-                        subject = f"{desc} — {att_text}" if att_text and att_text != desc else (desc or att_text)
-                        pdf_url = (row.get("attchmntFile") or "").strip()
-                        filing_dt = parse_nse_time(row.get("sort_date") or row.get("an_dt") or "")
-                        process_candidate("NSE", f"nse:{symbol}:{seq_id}", company, symbol, subject, pdf_url, filing_dt)
+                    handle_nse_rows(rows[:40])
             elif resp.status_code in (401, 403):
                 print(f"[NSE] HTTP {resp.status_code} — refreshing cookies (BSE unaffected).")
-                refresh_cookies()
+                warmup_nse(session)
+                last_cookie_refresh = time.monotonic()
                 backoff = min(backoff * 1.5, 30.0)
             else:
                 print(f"[NSE] HTTP {resp.status_code}")
@@ -352,13 +392,57 @@ def nse_worker() -> None:
             backoff = min(backoff * 1.5, 30.0)
 
         elapsed = time.monotonic() - loop_start
-        wait_time = max(0.5, backoff - elapsed)
-        stop_event.wait(wait_time)
+        stop_event.wait(max(0.5, backoff - elapsed))
 
     session.close()
 
 
-# ================= WORKER 3: INSTANT TELEGRAM DISPATCHER =================
+# ================= EVENING SWEEP WORKERS =================
+def bse_sweep_once() -> None:
+    session = cf_requests.Session(impersonate="chrome")
+    try:
+        for page in range(1, SWEEP_MAX_BSE_PAGES + 1):
+            resp = session.get(BSE_URL, params=bse_params(page), headers=BSE_HEADERS, timeout=6.0)
+            if resp.status_code != 200:
+                print(f"[BSE SWEEP] Page {page} HTTP {resp.status_code}")
+                break
+            rows = resp.json().get("Table") or []
+            if not rows:
+                break
+            hit_stale = handle_bse_rows(rows)
+            if hit_stale:
+                break
+        print("[BSE SWEEP] Completed.")
+    except Exception as e:
+        print(f"[BSE SWEEP] Error: {e}")
+    finally:
+        session.close()
+
+
+def nse_sweep_once() -> None:
+    session = cf_requests.Session(impersonate="chrome")
+    try:
+        warmup_nse(session)
+        for attempt in range(2):
+            resp = session.get(NSE_API_URL, headers=NSE_HEADERS, timeout=8.0)
+            if resp.status_code == 200:
+                rows = resp.json()
+                if isinstance(rows, list):
+                    handle_nse_rows(rows)
+                print(f"[NSE SWEEP] Completed ({len(rows) if isinstance(rows, list) else 0} rows scanned).")
+                break
+            if attempt == 0 and resp.status_code in (401, 403):
+                warmup_nse(session)
+                time.sleep(1.5)
+            else:
+                print(f"[NSE SWEEP] HTTP {resp.status_code}")
+    except Exception as e:
+        print(f"[NSE SWEEP] Error: {e}")
+    finally:
+        session.close()
+
+
+# ================= INSTANT TELEGRAM DISPATCHER =================
 def telegram_worker() -> None:
     session = cf_requests.Session()
     tg_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
@@ -375,16 +459,25 @@ def telegram_worker() -> None:
             sym = html.escape(item["symbol"])
             subj = html.escape(item["subject"][:500])
             exch = item["exchange"]
+            mode_tag = " [SWEEP]" if MODE == "sweep" else ""
 
             time_line = ""
             if item["filing_dt"]:
                 delay = max(0.0, (now_ist() - item["filing_dt"]).total_seconds())
-                time_line = f"\n🕒 <b>Filed:</b> {item['filing_dt'].strftime('%H:%M:%S')} IST  |  ⚡ <b>Delay:</b> {delay:.1f}s"
+                delay_str = f"{delay:.1f}s" if delay < 120 else f"{delay / 60:.1f}m"
+                time_line = (
+                    f"\n🕒 <b>Filed:</b> {item['filing_dt'].strftime('%H:%M:%S')} IST  |  "
+                    f"⚡ <b>Delay:</b> {delay_str}"
+                )
 
-            pdf_line = f"\n📄 <a href=\"{html.escape(item['pdf_url'])}\">Open Official PDF</a>" if item["pdf_url"] else ""
+            pdf_line = (
+                f"\n📄 <a href=\"{html.escape(item['pdf_url'])}\">Open Official PDF</a>"
+                if item["pdf_url"]
+                else ""
+            )
 
             msg = (
-                f"<b>{badge}</b>  [{exch}]\n"
+                f"<b>{badge}</b>  [{exch}]{mode_tag}\n"
                 f"🏢 <b>{comp}</b> (<code>{sym}</code>)\n"
                 f"📝 {subj}"
                 f"{time_line}"
@@ -407,9 +500,8 @@ def telegram_worker() -> None:
                 else:
                     print(f"[ALERT SENT] [{exch}] {item['category']} | {item['company']}")
             else:
-                print(f"[DRY RUN] [{exch}] {item['category']} | {item['company']} | {item['subject'][:80]}")
+                print(f"[DRY RUN] [{exch}] {item['category']} | {item['company']}")
 
-            # Fast local SSD write (never blocks BSE/NSE pollers)
             save_state()
         except Exception as e:
             print(f"[TG] Error: {e}")
@@ -430,26 +522,34 @@ def main() -> None:
     signal.signal(signal.SIGINT, handle_signal)
 
     load_state()
-    end_time = time.monotonic() + (RUN_MINUTES * 60)
-    print(
-        f"[SYS] Dual-Exchange Fast Screener LIVE at {now_ist().strftime('%H:%M:%S IST')} "
-        f"| Duration: {RUN_MINUTES}m | BSE: {BSE_POLL_SECONDS}s | NSE: {NSE_POLL_SECONDS}s"
-    )
-
-    threads = [
-        threading.Thread(target=telegram_worker, name="tg", daemon=False),
-        threading.Thread(target=bse_worker, name="bse", daemon=True),
-        threading.Thread(target=nse_worker, name="nse", daemon=True),
-    ]
-    for t in threads:
-        t.start()
+    tg_thread = threading.Thread(target=telegram_worker, name="tg", daemon=False)
+    tg_thread.start()
 
     try:
-        while not stop_event.is_set() and time.monotonic() < end_time:
-            stop_event.wait(2.0)
+        if MODE == "sweep":
+            print(f"[SYS] Evening SWEEP started at {now_ist().strftime('%H:%M:%S IST')} (lookback: {MAX_AGE_SECONDS // 60}m)")
+            bse_t = threading.Thread(target=bse_sweep_once, name="bse-sweep")
+            nse_t = threading.Thread(target=nse_sweep_once, name="nse-sweep")
+            bse_t.start()
+            nse_t.start()
+            bse_t.join()
+            nse_t.join()
+        else:
+            end_time = time.monotonic() + (RUN_MINUTES * 60)
+            print(
+                f"[SYS] LIVE Fast Screener started at {now_ist().strftime('%H:%M:%S IST')} "
+                f"| Duration: {RUN_MINUTES}m | BSE: {BSE_POLL_SECONDS}s | NSE: {NSE_POLL_SECONDS}s"
+            )
+            bse_t = threading.Thread(target=bse_live_worker, name="bse-live", daemon=True)
+            nse_t = threading.Thread(target=nse_live_worker, name="nse-live", daemon=True)
+            bse_t.start()
+            nse_t.start()
+            while not stop_event.is_set() and time.monotonic() < end_time:
+                stop_event.wait(2.0)
     finally:
         stop_event.set()
         alert_queue.join()
+        tg_thread.join(timeout=10.0)
         save_state()
         print(f"[SYS] Clean shutdown complete at {now_ist().strftime('%H:%M:%S IST')}.")
 
