@@ -1,66 +1,53 @@
-name: Dual Exchange Screener (BSE + NSE)
+name: Dual Exchange Fast Screener (BSE + NSE)
 
 on:
-  # Trigger every 10 minutes during market hours via cron-job.org -> workflow_dispatch
-  # (GitHub's built-in `schedule` cron drifts 15-45+ minutes under load).
   workflow_dispatch:
     inputs:
-      send_test_ping:
-        description: "Send a test Telegram message"
+      run_minutes:
+        description: "Session length in minutes (default 178)"
         required: false
-        default: false
-        type: boolean
-      loop_duration_sec:
-        description: "Seconds to poll continuously inside this run (default 550 = ~9m10s)"
-        required: false
-        default: "550"
-        type: string
+        default: "178"
 
 permissions:
   contents: write
 
-concurrency:
-  group: dual-exchange-screener
-  cancel-in-progress: false
-
 jobs:
   run-screener:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 190
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
-      - name: Setup Python (with pip cache)
+      - name: Setup Python with pip cache
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: "pip"
-          cache-dependency-path: "requirements.txt"
 
       - name: Install dependencies
-        run: pip install --disable-pip-version-check -q -r requirements.txt
+        run: pip install -r requirements.txt
 
-      - name: Run low-latency dual-exchange screener loop
+      - name: Run Fast Dual-Exchange Screener
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          SEND_TEST_PING: ${{ inputs.send_test_ping || 'false' }}
-          LOOP_DURATION_SEC: ${{ inputs.loop_duration_sec || '550' }}
-          POLL_INTERVAL_SEC: "10"
-          ENABLE_FLASH_EDIT: "true"
-        run: python screener.py
+          RUN_MINUTES: ${{ github.event.inputs.run_minutes || '178' }}
+          BSE_POLL_SECONDS: "3.0"
+          NSE_POLL_SECONDS: "5.0"
+        run: python -u screener.py
 
-      - name: Commit & push updated state.json
+      - name: Persist deduplication state
         if: always()
         run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
           if [ -n "$(git status --porcelain state.json)" ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add state.json
-            git commit -m "chore: update filing state [skip ci]" || exit 0
-            git pull --rebase --autostash origin main || true
-            git push || true
+            git commit -m "chore: update filing state [skip ci]"
+            git pull --rebase origin main || true
+            git push
           fi
