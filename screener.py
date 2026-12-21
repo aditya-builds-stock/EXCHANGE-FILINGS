@@ -19,21 +19,22 @@ MODE = os.environ.get("MODE", "live").strip().lower()  # "live" or "sweep"
 RUN_MINUTES = int(os.environ.get("RUN_MINUTES", "299"))
 BSE_POLL_SECONDS = float(os.environ.get("BSE_POLL_SECONDS", "1.5"))
 NSE_POLL_SECONDS = float(os.environ.get("NSE_POLL_SECONDS", "3.5"))
+SEND_STARTUP_PING = os.environ.get("SEND_STARTUP_PING", "true").lower() == "true"
 
-# Default lookback: 10 min in live mode (covers 11 AM handoff), 3 hours in evening sweep mode
 DEFAULT_MAX_AGE = 10800 if MODE == "sweep" else 600
 MAX_AGE_SECONDS = int(os.environ.get("MAX_AGE_SECONDS", str(DEFAULT_MAX_AGE)))
 
 STATE_FILE = "state.json"
 DEDUP_WINDOW_SECONDS = 48 * 3600       # 48-hour cross-exchange dedup window
 NSE_COOKIE_TTL_SECONDS = 720           # Refresh NSE cookies every 12 min
-SWEEP_MAX_BSE_PAGES = 5                # Paginate deeper during 2-hour evening sweeps
+HEARTBEAT_SECONDS = 1800               # Log health stats every 30 min
+SWEEP_MAX_BSE_PAGES = 5                # Paginate deeper during evening sweeps
 
 # Add stock symbols or company name fragments (UPPERCASE) to bypass keyword filter
 VIP_WATCHLIST = {
+    # "AZAD",
     # "HSCL",
     # "PSPPROJECT",
-    # "PATANJALI",
 }
 
 # ================= KEYWORD RULES =================
@@ -42,7 +43,7 @@ CATALYST_PATTERNS = {
         r"\b(buyback|buy-back|buy\s+back)\b", re.I
     ),
     "BONUS_SPLIT": re.compile(
-        r"\b(bonus\s+issue|bonus\s+share|issue\s+of\s+bonus|stock\s+split|sub-division|subdivision\s+of)\b", re.I
+        r"\b(bonus|stock\s+split|sub-division|subdivision\s+of)\b", re.I
     ),
     "DIVIDEND": re.compile(
         r"\b(special\s+dividend)\b", re.I
@@ -51,9 +52,20 @@ CATALYST_PATTERNS = {
         r"\b(delisting|delist)\b", re.I
     ),
     "ORDER": re.compile(
-        r"\b(award\s+of\s+order|bagged\s+(?:an?\s+)?order|work\s+order|letter\s+of\s+award|"
-        r"letter\s+of\s+intent|contract\s+awarded|l1\s+bidder|l-1\s+bidder|"
-        r"received\s+(?:an?\s+)?order|receipt\s+of\s+(?:an?\s+)?order|order\s+worth|mega\s+order|purchase\s+order)\b", re.I
+        r"\b("
+        r"award\s+of\s+order|receipt\s+of\s+order|"
+        r"bagging.{0,20}(?:order|contract)|receiving.{0,20}(?:order|contract)|"
+        r"bagged\s+(?:an?\s+)?(?:order|contract)|received\s+(?:an?\s+)?(?:order|contract)|"
+        r"work\s+order|purchase\s+order|mega\s+order|repeat\s+order|export\s+order|order\s+worth|"
+        r"letter\s+of\s+(?:award|intent|acceptance)|"
+        r"contract\s+(?:awarded|extension|worth|value|signed)|"
+        r"l1\s+bidder|l-1\s+bidder|lowest\s+bidder|"
+        r"long[\s-]+term\s+(?:supply\s+)?(?:agreement|contract)|"
+        r"(?:supply|master|framework|manufacturing|offtake)\s+agreement|"
+        r"signed\s+(?:an?\s+)?(?:amendment|agreement|contract|mou|pact|deal)|"
+        r"agreements?,?\s+contracts?,?\s+arrangements?|"
+        r"memorandum\s+of\s+understanding|mou|joint\s+venture"
+        r")\b", re.I
     ),
     "M_AND_A": re.compile(
         r"\b(demerger|merger|amalgamation|acquisition|open\s+offer|slump\s+sale)\b", re.I
@@ -64,9 +76,12 @@ CATALYST_PATTERNS = {
 }
 
 NOISE_PATTERN = re.compile(
-    r"\b(newspaper\s+publication|newspaper\s+clipping|closure\s+of\s+trading\s+window|"
+    r"\b("
+    r"newspaper\s+publication|newspaper\s+clipping|closure\s+of\s+trading\s+window|"
     r"loss\s+of\s+share\s+certificate|duplicate\s+share\s+certificate|intimation\s+of\s+loss|"
-    r"transcript\s+of\s+earnings|audio\s+recording)\b", re.I
+    r"transcript\s+of\s+earnings|audio\s+recording|"
+    r"tripartite\s+agreement|listing\s+agreement|escrow\s+agreement|depository\s+agreement"
+    r")\b", re.I
 )
 
 CATEGORY_BADGE = {
@@ -74,7 +89,7 @@ CATEGORY_BADGE = {
     "BONUS_SPLIT": "🎁 BONUS / SPLIT",
     "DIVIDEND": "💵 SPECIAL DIVIDEND",
     "DELISTING": "🚪 DELISTING",
-    "ORDER": "🏗️ ORDER WIN",
+    "ORDER": "🏗️ ORDER / DEAL WIN",
     "M_AND_A": "🤝 M&A / DEMERGER",
     "CAPEX": "🏭 CAPEX / EXPANSION",
     "VIP": "⭐ VIP WATCHLIST",
@@ -105,6 +120,7 @@ alert_queue: queue.Queue = queue.Queue()
 
 seen_ids: dict[str, float] = {}
 seen_dedup: dict[str, float] = {}
+stats = {"bse_polls": 0, "nse_polls": 0, "alerts_sent": 0}
 
 
 def now_ist() -> datetime:
@@ -158,10 +174,12 @@ def save_state() -> None:
 
 
 def match_filing(company: str, symbol: str, text: str) -> str | None:
-    if NOISE_PATTERN.search(text):
+    # Normalize BSE underscores (Award_of_Order) & NSE slashes (Bagging/Receiving)
+    clean_text = re.sub(r"\s+", " ", re.sub(r"[_/]+", " ", text))
+    if NOISE_PATTERN.search(clean_text):
         return None
     for category, pattern in CATALYST_PATTERNS.items():
-        if pattern.search(text):
+        if pattern.search(clean_text):
             return category
     upper_ident = f"{symbol} {company}".upper()
     if any(vip in upper_ident for vip in VIP_WATCHLIST):
@@ -218,8 +236,9 @@ def process_candidate(
     filing_dt: datetime | None,
 ) -> str:
     """Returns 'seen', 'stale', 'ignored', or 'queued'."""
-    if raw_id in seen_ids:
-        return "seen"
+    with state_lock:
+        if raw_id in seen_ids:
+            return "seen"
 
     if filing_dt is not None:
         age_sec = (now_ist() - filing_dt).total_seconds()
@@ -253,7 +272,7 @@ def process_candidate(
 
 
 def handle_bse_rows(rows: list[dict]) -> bool:
-    """Processes BSE rows. Returns True if we hit stale filings (safe to stop paginating)."""
+    """Processes BSE rows. Returns True if stale filings reached."""
     hit_stale = False
     for row in rows:
         news_id = str(row.get("NEWSID", "")).strip()
@@ -261,13 +280,12 @@ def handle_bse_rows(rows: list[dict]) -> bool:
             continue
         company = (row.get("SLONGNAME") or "Unknown").strip()
         scrip = str(row.get("SCRIP_CD") or "").strip()
-        headline = (row.get("HEADLINE") or "").strip()
+        subcat = (row.get("SUBCATNAME") or "").strip()
         newssub = (row.get("NEWSSUB") or "").strip()
-        subject = (
-            f"{newssub} — {headline}"
-            if headline and headline not in newssub
-            else (newssub or headline)
-        )
+        headline = (row.get("HEADLINE") or "").strip()
+        more = (row.get("MORE") or "").strip()
+        parts = [p for p in (subcat, newssub, headline, more) if p]
+        subject = " — ".join(dict.fromkeys(parts))
         att = (row.get("ATTACHMENTNAME") or "").strip()
         pdf_url = (
             f"https://www.bseindia.com/xml-data/corpfiling/AttachLive/{att}"
@@ -341,11 +359,13 @@ def bse_live_worker() -> None:
     while not stop_event.is_set():
         loop_start = time.monotonic()
         try:
-            resp = session.get(BSE_URL, params=bse_params(1), headers=BSE_HEADERS, timeout=4.0)
+            resp = session.get(BSE_URL, params=bse_params(1), headers=BSE_HEADERS, timeout=5.0)
             if resp.status_code == 200:
                 backoff = BSE_POLL_SECONDS
                 rows = resp.json().get("Table") or []
                 handle_bse_rows(rows[:30])
+                with state_lock:
+                    stats["bse_polls"] += 1
             else:
                 print(f"[BSE] HTTP {resp.status_code} — backing off briefly.")
                 backoff = min(backoff * 1.5, 15.0)
@@ -379,6 +399,8 @@ def nse_live_worker() -> None:
                 rows = resp.json()
                 if isinstance(rows, list):
                     handle_nse_rows(rows[:40])
+                with state_lock:
+                    stats["nse_polls"] += 1
             elif resp.status_code in (401, 403):
                 print(f"[NSE] HTTP {resp.status_code} — refreshing cookies (BSE unaffected).")
                 warmup_nse(session)
@@ -447,6 +469,26 @@ def telegram_worker() -> None:
     session = cf_requests.Session()
     tg_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
 
+    def post_tg(text: str, silent: bool = False) -> bool:
+        if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+            print(f"[DRY RUN] {text}")
+            return True
+        r = session.post(
+            tg_url,
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+                "disable_notification": silent,
+            },
+            timeout=5.0,
+        )
+        if r.status_code != 200:
+            print(f"[TG] Failed ({r.status_code}): {r.text}")
+            return False
+        return True
+
     while not stop_event.is_set() or not alert_queue.empty():
         try:
             item = alert_queue.get(timeout=1.0)
@@ -454,6 +496,10 @@ def telegram_worker() -> None:
             continue
 
         try:
+            if "system_msg" in item:
+                post_tg(item["system_msg"], silent=True)
+                continue
+
             badge = CATEGORY_BADGE.get(item["category"], item["category"])
             comp = html.escape(item["company"])
             sym = html.escape(item["symbol"])
@@ -484,23 +530,10 @@ def telegram_worker() -> None:
                 f"{pdf_line}"
             )
 
-            if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
-                r = session.post(
-                    tg_url,
-                    json={
-                        "chat_id": TELEGRAM_CHAT_ID,
-                        "text": msg,
-                        "parse_mode": "HTML",
-                        "disable_web_page_preview": True,
-                    },
-                    timeout=5.0,
-                )
-                if r.status_code != 200:
-                    print(f"[TG] Failed ({r.status_code}): {r.text}")
-                else:
-                    print(f"[ALERT SENT] [{exch}] {item['category']} | {item['company']}")
-            else:
-                print(f"[DRY RUN] [{exch}] {item['category']} | {item['company']}")
+            if post_tg(msg, silent=False):
+                with state_lock:
+                    stats["alerts_sent"] += 1
+                print(f"[ALERT SENT] [{exch}] {item['category']} | {item['company']}")
 
             save_state()
         except Exception as e:
@@ -535,17 +568,38 @@ def main() -> None:
             bse_t.join()
             nse_t.join()
         else:
+            start_str = now_ist().strftime("%H:%M:%S IST")
             end_time = time.monotonic() + (RUN_MINUTES * 60)
+            last_heartbeat = time.monotonic()
             print(
-                f"[SYS] LIVE Fast Screener started at {now_ist().strftime('%H:%M:%S IST')} "
+                f"[SYS] LIVE Fast Screener started at {start_str} "
                 f"| Duration: {RUN_MINUTES}m | BSE: {BSE_POLL_SECONDS}s | NSE: {NSE_POLL_SECONDS}s"
             )
+            if SEND_STARTUP_PING:
+                alert_queue.put(
+                    {
+                        "system_msg": (
+                            f"🟢 <b>Exchange Screener Live</b> ({start_str})\n"
+                            f"⚡ BSE: {BSE_POLL_SECONDS}s • NSE: {NSE_POLL_SECONDS}s • Shift: {RUN_MINUTES}m"
+                        )
+                    }
+                )
+
             bse_t = threading.Thread(target=bse_live_worker, name="bse-live", daemon=True)
             nse_t = threading.Thread(target=nse_live_worker, name="nse-live", daemon=True)
             bse_t.start()
             nse_t.start()
+
             while not stop_event.is_set() and time.monotonic() < end_time:
                 stop_event.wait(2.0)
+                if time.monotonic() - last_heartbeat >= HEARTBEAT_SECONDS:
+                    with state_lock:
+                        b_cnt, n_cnt, a_cnt = stats["bse_polls"], stats["nse_polls"], stats["alerts_sent"]
+                    print(
+                        f"[HEARTBEAT] {now_ist().strftime('%H:%M:%S IST')} "
+                        f"| BSE polls: {b_cnt} | NSE polls: {n_cnt} | Alerts sent: {a_cnt}"
+                    )
+                    last_heartbeat = time.monotonic()
     finally:
         stop_event.set()
         alert_queue.join()
