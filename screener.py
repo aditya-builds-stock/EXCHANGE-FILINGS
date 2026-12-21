@@ -74,14 +74,17 @@ CATALYST_PATTERNS = {
         r"\b(commercial\s+production|capacity\s+expansion|commissioning\s+of)\b", re.I
     ),
 }
-
 NOISE_PATTERN = re.compile(
     r"\b("
     r"newspaper\s+publication|newspaper\s+clipping|closure\s+of\s+trading\s+window|"
     r"loss\s+of\s+share\s+certificate|duplicate\s+share\s+certificate|intimation\s+of\s+loss|"
     r"transcript\s+of\s+earnings|audio\s+recording|"
-    r"tripartite\s+agreement|listing\s+agreement|escrow\s+agreement|depository\s+agreement"
+    r"tripartite\s+agreement|listing\s+agreement|escrow\s+agreement|depository\s+agreement|"
+    r"disclosures?\s+under\s+reg(?:ulation)?\.?\s*(?:10|29|31)\b|"
+    r"reg(?:ulation)?\.?\s*(?:29|31)\s*\(\s*[12]\s*\)"
     r")\b", re.I
+)
+
 )
 
 CATEGORY_BADGE = {
