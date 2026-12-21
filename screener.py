@@ -83,7 +83,6 @@ NOISE_PATTERN = re.compile(
     r"disclosures?\s+under\s+reg(?:ulation)?\.?\s*(?:10|29|31)\b|"
     r"reg(?:ulation)?\.?\s*(?:29|31)\s*\(\s*[12]\s*\)"
     r")\b", re.I
-)
 
 )
 
