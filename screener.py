@@ -74,16 +74,21 @@ CATALYST_PATTERNS = {
         r"\b(commercial\s+production|capacity\s+expansion|commissioning\s+of)\b", re.I
     ),
 }
+
 NOISE_PATTERN = re.compile(
-    r"\b("
+    r"(?:\b(?:"
     r"newspaper\s+publication|newspaper\s+clipping|closure\s+of\s+trading\s+window|"
     r"loss\s+of\s+share\s+certificate|duplicate\s+share\s+certificate|intimation\s+of\s+loss|"
     r"transcript\s+of\s+earnings|audio\s+recording|"
     r"tripartite\s+agreement|listing\s+agreement|escrow\s+agreement|depository\s+agreement|"
-    r"disclosures?\s+under\s+reg(?:ulation)?\.?\s*(?:10|29|31)\b|"
-    r"reg(?:ulation)?\.?\s*(?:29|31)\s*\(\s*[12]\s*\)"
-    r")\b", re.I
+    r"disclosures?\s+under\s+reg(?:ulation)?\.?\s*(?:10|29|31)|"
+    r"intimation\s+under\s+reg(?:ulation)?\.?\s*(?:10|29|31)"
+    r")\b|\breg(?:ulation)?\.?\s*(?:10|29|31)\s*\(\s*[1-6]\s*\))", re.I
+)
 
+# Prevents the SEBI SAST law title from triggering "acquisition" in M_AND_A
+STATUTE_TITLE_PATTERN = re.compile(
+    r"\bsubstantial\s+acquisition\s+of\s+shares(?:\s*(?:&|and)\s*takeovers?)?\b", re.I
 )
 
 CATEGORY_BADGE = {
@@ -180,6 +185,7 @@ def match_filing(company: str, symbol: str, text: str) -> str | None:
     clean_text = re.sub(r"\s+", " ", re.sub(r"[_/]+", " ", text))
     if NOISE_PATTERN.search(clean_text):
         return None
+    clean_text = STATUTE_TITLE_PATTERN.sub(" ", clean_text)
     for category, pattern in CATALYST_PATTERNS.items():
         if pattern.search(clean_text):
             return category
