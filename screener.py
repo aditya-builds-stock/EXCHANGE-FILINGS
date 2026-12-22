@@ -1,3 +1,4 @@
+import base64
 import html
 import json
 import os
@@ -6,6 +7,7 @@ import re
 import signal
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from curl_cffi import requests as cf_requests
 
@@ -14,6 +16,8 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
 
 MODE = os.environ.get("MODE", "live").strip().lower()  # "live" or "sweep"
 RUN_MINUTES = int(os.environ.get("RUN_MINUTES", "299"))
@@ -29,6 +33,19 @@ DEDUP_WINDOW_SECONDS = 48 * 3600       # 48-hour cross-exchange dedup window
 NSE_COOKIE_TTL_SECONDS = 720           # Refresh NSE cookies every 12 min
 HEARTBEAT_SECONDS = 1800               # Log health stats every 30 min
 SWEEP_MAX_BSE_PAGES = 5                # Paginate deeper during evening sweeps
+MAX_PDF_BYTES = 12 * 1024 * 1024       # Skip AI summary if PDF > 12 MB
+
+# Categories that get a background AI PDF summary edit
+AI_SUMMARY_CATEGORIES = {
+    "BUYBACK",
+    "BONUS_SPLIT",
+    "DIVIDEND",
+    "DELISTING",
+    "ORDER",
+    "M_AND_A",
+    "CAPEX",
+    "VIP",
+}
 
 # Add stock symbols or company name fragments (UPPERCASE) to bypass keyword filter
 VIP_WATCHLIST = {
@@ -67,8 +84,12 @@ CATALYST_PATTERNS = {
         r"memorandum\s+of\s+understanding|mou|joint\s+venture"
         r")\b", re.I
     ),
+    # Tightened: only major structural M&A / Demerger events (no routine Reg 30 acquisitions)
     "M_AND_A": re.compile(
-        r"\b(demerger|merger|amalgamation|acquisition|open\s+offer|slump\s+sale)\b", re.I
+        r"\b("
+        r"demerger|merger|amalgamation|scheme\s+of\s+arrangement|"
+        r"open\s+offer|takeover|slump\s+sale|divestment"
+        r")\b", re.I
     ),
     "CAPEX": re.compile(
         r"\b(commercial\s+production|capacity\s+expansion|commissioning\s+of)\b", re.I
@@ -81,12 +102,16 @@ NOISE_PATTERN = re.compile(
     r"loss\s+of\s+share\s+certificate|duplicate\s+share\s+certificate|intimation\s+of\s+loss|"
     r"transcript\s+of\s+earnings|audio\s+recording|"
     r"tripartite\s+agreement|listing\s+agreement|escrow\s+agreement|depository\s+agreement|"
+    r"incorporation\s+of\s+(?:a\s+)?(?:company|subsidiary|wholly\s+owned\s+subsidiary|step[\s-]+down\s+subsidiary|spv)|"
+    r"section\s+8\s+of\s+the\s+companies\s+act|limited\s+by\s+guarantee|"
+    r"updates?\s+on\s+acquisition|completion\s+of\s+acquisition|closure\s+of\s+acquisition|"
+    r"corrigendum|"
     r"disclosures?\s+under\s+reg(?:ulation)?\.?\s*(?:10|29|31)|"
     r"intimation\s+under\s+reg(?:ulation)?\.?\s*(?:10|29|31)"
     r")\b|\breg(?:ulation)?\.?\s*(?:10|29|31)\s*\(\s*[1-6]\s*\))", re.I
 )
 
-# Prevents the SEBI SAST law title from triggering "acquisition" in M_AND_A
+# Prevents the SEBI SAST law title from triggering "takeover" in M_AND_A
 STATUTE_TITLE_PATTERN = re.compile(
     r"\bsubstantial\s+acquisition\s+of\s+shares(?:\s*(?:&|and)\s*takeovers?)?\b", re.I
 )
@@ -100,6 +125,17 @@ CATEGORY_BADGE = {
     "M_AND_A": "🤝 M&A / DEMERGER",
     "CAPEX": "🏭 CAPEX / EXPANSION",
     "VIP": "⭐ VIP WATCHLIST",
+}
+
+CATEGORY_PROMPTS = {
+    "ORDER": "Extract ONLY: Order Value (exact ₹/USD amount & incl/excl GST if stated), Client/Customer, Scope/Product, Execution timeline, Domestic/International.",
+    "BUYBACK": "Extract ONLY: Buyback Price per share, Total Size (₹ Cr), Route (Tender Offer / Open Market), Record Date or Board Meeting Date.",
+    "M_AND_A": "Extract ONLY: Exact Event (Demerger/Merger/Slump Sale/Open Offer), Entities involved, Share Swap Ratio or Deal Value, Record/Effective Date (if stated).",
+    "BONUS_SPLIT": "Extract ONLY: Exact Ratio (e.g., 1:1 Bonus or Face Value ₹10 to ₹2), Record Date or Board Meeting Date.",
+    "DIVIDEND": "Extract ONLY: Exact Special Dividend per share (₹), Record Date, Payment timeline (if stated).",
+    "DELISTING": "Extract ONLY: Floor/Offer Price (if stated), Acquirer/Promoter name, Key milestone or Board Meeting Date.",
+    "CAPEX": "Extract ONLY: Facility/Product, Capacity Added, Capex Investment (₹ Cr), Commercial Production/Commissioning Date.",
+    "VIP": "Extract ONLY the core material event, exact rupee/percentage numbers, and key dates.",
 }
 
 BSE_URL = "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
@@ -124,10 +160,11 @@ NSE_HEADERS = {
 stop_event = threading.Event()
 state_lock = threading.Lock()
 alert_queue: queue.Queue = queue.Queue()
+ai_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="ai-pdf")
 
 seen_ids: dict[str, float] = {}
 seen_dedup: dict[str, float] = {}
-stats = {"bse_polls": 0, "nse_polls": 0, "alerts_sent": 0}
+stats = {"bse_polls": 0, "nse_polls": 0, "alerts_sent": 0, "ai_edits": 0}
 
 
 def now_ist() -> datetime:
@@ -181,7 +218,6 @@ def save_state() -> None:
 
 
 def match_filing(company: str, symbol: str, text: str) -> str | None:
-    # Normalize BSE underscores (Award_of_Order) & NSE slashes (Bagging/Receiving)
     clean_text = re.sub(r"\s+", " ", re.sub(r"[_/]+", " ", text))
     if NOISE_PATTERN.search(clean_text):
         return None
@@ -358,6 +394,134 @@ def warmup_nse(session: cf_requests.Session) -> bool:
         return False
 
 
+# ================= BACKGROUND AI PDF SUMMARIZER =================
+def format_ai_bullets_html(raw_text: str) -> str:
+    """Safely escapes Gemini output for Telegram HTML and bolds bullet labels."""
+    lines = []
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip().lstrip("*-•").strip()
+        if not line:
+            continue
+        line = re.sub(r"\*\*(.+?)\*\*", r"\1", line)
+        escaped = html.escape(line)
+        if ":" in escaped:
+            label, rest = escaped.split(":", 1)
+            if len(label) <= 32:
+                lines.append(f"• <b>{label.strip()}:</b> {rest.strip()}")
+                continue
+        lines.append(f"• {escaped}")
+    return "\n".join(lines[:4])
+
+
+def summarize_and_edit_alert(
+    message_id: int,
+    header_block: str,
+    footer_block: str,
+    item: dict,
+) -> None:
+    """Downloads official PDF, extracts strict facts via Gemini, and edits the TG alert."""
+    pdf_url = item.get("pdf_url", "")
+    if not (GEMINI_API_KEY and pdf_url and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+
+    session = cf_requests.Session(impersonate="chrome")
+    try:
+        referer = (
+            "https://www.bseindia.com/"
+            if item["exchange"] == "BSE"
+            else "https://www.nseindia.com/"
+        )
+        pdf_resp = session.get(
+            pdf_url,
+            headers={"Referer": referer, "Accept": "application/pdf,*/*"},
+            timeout=12.0,
+        )
+        if pdf_resp.status_code != 200:
+            print(f"[AI] PDF download HTTP {pdf_resp.status_code} for {item['company']}")
+            return
+
+        pdf_bytes = pdf_resp.content
+        if len(pdf_bytes) < 500 or len(pdf_bytes) > MAX_PDF_BYTES or not pdf_bytes.startswith(b"%PDF"):
+            print(f"[AI] Skipped non-PDF or oversized file ({len(pdf_bytes)} bytes) for {item['company']}")
+            return
+
+        category_focus = CATEGORY_PROMPTS.get(item["category"], CATEGORY_PROMPTS["VIP"])
+        prompt = (
+            f"You are a precision Indian stock market filing analyst. "
+            f"Read this official {item['exchange']} filing for {item['company']}.\n"
+            f"{category_focus}\n"
+            f"STRICT RULES:\n"
+            f"1. Output ONLY 2 to 4 short bullet points starting with '• Label: Value'.\n"
+            f"2. ONLY include exact numbers, names, and dates explicitly printed in the PDF. NEVER guess or extrapolate.\n"
+            f"3. If a key number (like order value) is not disclosed in the PDF, explicitly write 'Not disclosed'.\n"
+            f"4. No intro, no disclaimer, no markdown formatting, max 350 characters total."
+        )
+
+        gemini_url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+        )
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {
+                            "inline_data": {
+                                "mime_type": "application/pdf",
+                                "data": base64.b64encode(pdf_bytes).decode("ascii"),
+                            }
+                        },
+                        {"text": prompt},
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.0,
+                "maxOutputTokens": 280,
+                "thinkingConfig": {"thinkingBudget": 0},
+            },
+        }
+
+        g_resp = session.post(gemini_url, json=payload, timeout=20.0)
+        if g_resp.status_code != 200:
+            print(f"[AI] Gemini HTTP {g_resp.status_code}: {g_resp.text[:200]}")
+            return
+
+        candidates = g_resp.json().get("candidates") or []
+        parts = (candidates[0].get("content") or {}).get("parts") or [] if candidates else []
+        raw_summary = "".join(p.get("text", "") for p in parts).strip()
+        if not raw_summary:
+            return
+
+        bullets_html = format_ai_bullets_html(raw_summary)
+        if not bullets_html:
+            return
+
+        updated_msg = f"{header_block}\n\n{bullets_html}{footer_block}"
+        edit_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText"
+        e_resp = session.post(
+            edit_url,
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "message_id": message_id,
+                "text": updated_msg,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=6.0,
+        )
+        if e_resp.status_code == 200:
+            with state_lock:
+                stats["ai_edits"] += 1
+            print(f"[AI EDIT OK] {item['company']} (msg {message_id})")
+        else:
+            print(f"[AI EDIT ERR] HTTP {e_resp.status_code}: {e_resp.text[:150]}")
+    except Exception as e:
+        print(f"[AI] Error for {item['company']}: {e}")
+    finally:
+        session.close()
+
+
 # ================= LIVE MODE WORKERS =================
 def bse_live_worker() -> None:
     session = cf_requests.Session(impersonate="chrome")
@@ -477,10 +641,10 @@ def telegram_worker() -> None:
     session = cf_requests.Session()
     tg_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
 
-    def post_tg(text: str, silent: bool = False) -> bool:
+    def post_tg(text: str, silent: bool = False) -> int | None:
         if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
             print(f"[DRY RUN] {text}")
-            return True
+            return -1
         r = session.post(
             tg_url,
             json={
@@ -494,8 +658,8 @@ def telegram_worker() -> None:
         )
         if r.status_code != 200:
             print(f"[TG] Failed ({r.status_code}): {r.text}")
-            return False
-        return True
+            return None
+        return (r.json().get("result") or {}).get("message_id")
 
     while not stop_event.is_set() or not alert_queue.empty():
         try:
@@ -511,9 +675,13 @@ def telegram_worker() -> None:
             badge = CATEGORY_BADGE.get(item["category"], item["category"])
             comp = html.escape(item["company"])
             sym = html.escape(item["symbol"])
-            subj = html.escape(item["subject"][:500])
             exch = item["exchange"]
             mode_tag = " [SWEEP]" if MODE == "sweep" else ""
+
+            header_block = (
+                f"<b>{badge}</b>  [{exch}]{mode_tag}\n"
+                f"🏢 <b>{comp}</b> (<code>{sym}</code>)"
+            )
 
             time_line = ""
             if item["filing_dt"]:
@@ -529,19 +697,26 @@ def telegram_worker() -> None:
                 if item["pdf_url"]
                 else ""
             )
+            footer_block = f"{time_line}{pdf_line}"
 
-            msg = (
-                f"<b>{badge}</b>  [{exch}]{mode_tag}\n"
-                f"🏢 <b>{comp}</b> (<code>{sym}</code>)\n"
-                f"📝 {subj}"
-                f"{time_line}"
-                f"{pdf_line}"
-            )
+            # Instant clutter-free message (0ms AI delay)
+            msg = f"{header_block}{footer_block}"
+            msg_id = post_tg(msg, silent=False)
 
-            if post_tg(msg, silent=False):
+            if msg_id is not None:
                 with state_lock:
                     stats["alerts_sent"] += 1
                 print(f"[ALERT SENT] [{exch}] {item['category']} | {item['company']}")
+
+                if (
+                    msg_id > 0
+                    and GEMINI_API_KEY
+                    and item["pdf_url"]
+                    and item["category"] in AI_SUMMARY_CATEGORIES
+                ):
+                    ai_executor.submit(
+                        summarize_and_edit_alert, msg_id, header_block, footer_block, item
+                    )
 
             save_state()
         except Exception as e:
@@ -579,16 +754,17 @@ def main() -> None:
             start_str = now_ist().strftime("%H:%M:%S IST")
             end_time = time.monotonic() + (RUN_MINUTES * 60)
             last_heartbeat = time.monotonic()
+            ai_status = f"ON ({GEMINI_MODEL})" if GEMINI_API_KEY else "OFF (no key)"
             print(
                 f"[SYS] LIVE Fast Screener started at {start_str} "
-                f"| Duration: {RUN_MINUTES}m | BSE: {BSE_POLL_SECONDS}s | NSE: {NSE_POLL_SECONDS}s"
+                f"| Duration: {RUN_MINUTES}m | BSE: {BSE_POLL_SECONDS}s | NSE: {NSE_POLL_SECONDS}s | AI: {ai_status}"
             )
             if SEND_STARTUP_PING:
                 alert_queue.put(
                     {
                         "system_msg": (
                             f"🟢 <b>Exchange Screener Live</b> ({start_str})\n"
-                            f"⚡ BSE: {BSE_POLL_SECONDS}s • NSE: {NSE_POLL_SECONDS}s • Shift: {RUN_MINUTES}m"
+                            f"⚡ BSE: {BSE_POLL_SECONDS}s • NSE: {NSE_POLL_SECONDS}s • AI PDF: {ai_status}"
                         )
                     }
                 )
@@ -602,16 +778,20 @@ def main() -> None:
                 stop_event.wait(2.0)
                 if time.monotonic() - last_heartbeat >= HEARTBEAT_SECONDS:
                     with state_lock:
-                        b_cnt, n_cnt, a_cnt = stats["bse_polls"], stats["nse_polls"], stats["alerts_sent"]
+                        b_cnt = stats["bse_polls"]
+                        n_cnt = stats["nse_polls"]
+                        a_cnt = stats["alerts_sent"]
+                        ai_cnt = stats["ai_edits"]
                     print(
                         f"[HEARTBEAT] {now_ist().strftime('%H:%M:%S IST')} "
-                        f"| BSE polls: {b_cnt} | NSE polls: {n_cnt} | Alerts sent: {a_cnt}"
+                        f"| BSE: {b_cnt} | NSE: {n_cnt} | Alerts: {a_cnt} | AI Edits: {ai_cnt}"
                     )
                     last_heartbeat = time.monotonic()
     finally:
         stop_event.set()
         alert_queue.join()
         tg_thread.join(timeout=10.0)
+        ai_executor.shutdown(wait=True, cancel_futures=False)
         save_state()
         print(f"[SYS] Clean shutdown complete at {now_ist().strftime('%H:%M:%S IST')}.")
 
