@@ -577,6 +577,30 @@ def nse_sweep_once() -> None:
 
 
 # ================= TELEGRAM DISPATCHER =================
+def clean_headline(subject: str, company: str, symbol: str) -> str:
+    text = re.sub(r"\s+", " ", subject or "").strip()
+    # Remove redundant leading "Company Name - ScripCode -"
+    if symbol:
+        text = re.sub(
+            rf"^{re.escape(company)}\s*[-–—]\s*{re.escape(symbol)}\s*[-–—:]\s*",
+            "",
+            text,
+            flags=re.I,
+        )
+    # Remove "Announcement/Disclosure/Intimation under Regulation 30 (LODR)..." boilerplate
+    text = re.sub(
+        r"\b(?:announcement|disclosure|intimation|update)s?\s+under\s+reg(?:ulation)?\.?\s*30"
+        r"(?:\s*(?:of\s+)?(?:sebi\s*)?\(?(?:lodr|listing\s+obligations\s+and\s+disclosure\s+requirements)\)?(?:\s*regulations?,?\s*2015)?)?\s*[-–—:,]*\s*",
+        "",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(r"^[\s\-–—:]+", "", text).strip()
+    if len(text) > 220:
+        text = text[:217].rstrip() + "..."
+    return text
+
+
 def telegram_worker() -> None:
     session = cf_requests.Session()
     tg_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
@@ -629,10 +653,8 @@ def telegram_worker() -> None:
                 m_date = html.escape(item["meeting_date"]) if item["meeting_date"] else "Check PDF"
                 bm_date_line = f"\n📆 <b>Board Meet Date:</b> {m_date}"
 
-            # Instant, zero-latency filing headline from the exchange feed
-            clean_subj = re.sub(r"\s+", " ", item.get("subject") or "").strip()
-            if len(clean_subj) > 220:
-                clean_subj = clean_subj[:217].rstrip() + "..."
+            # Instant, zero-latency filing headline (stripped of Reg 30 boilerplate)
+            clean_subj = clean_headline(item.get("subject") or "", item["company"], item["symbol"])
             headline_block = f"\n📝 <i>{html.escape(clean_subj)}</i>" if clean_subj else ""
 
             time_line = ""
