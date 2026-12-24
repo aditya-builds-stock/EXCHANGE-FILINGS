@@ -9,14 +9,11 @@ import time
 from datetime import datetime, timedelta, timezone
 from curl_cffi import requests as cf_requests
 
-from pdf_summarizer import get_filing_hit
-
 # ================= CONFIGURATION =================
 IST = timezone(timedelta(hours=5, minutes=30))
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 MODE = os.environ.get("MODE", "live").strip().lower()  # "live" or "sweep"
 RUN_MINUTES = int(os.environ.get("RUN_MINUTES", "299"))
@@ -33,18 +30,6 @@ NSE_COOKIE_TTL_SECONDS = 720           # Refresh NSE cookies every 12 min
 HEARTBEAT_SECONDS = 1800               # Log health stats every 30 min
 SWEEP_MAX_BSE_PAGES = 5                # Paginate deeper during evening sweeps
 
-# Categories that get an inline 1-2 line AI PDF summary
-AI_SUMMARY_CATEGORIES = {
-    "BUYBACK",
-    "BONUS_SPLIT",
-    "DIVIDEND",
-    "DELISTING",
-    "ORDER",
-    "M_AND_A",
-    "CAPEX",
-    "VIP",
-}
-
 # Add stock symbols or company name fragments (UPPERCASE) to bypass keyword filter
 VIP_WATCHLIST = {
     # "AZAD",
@@ -52,13 +37,53 @@ VIP_WATCHLIST = {
     # "PSPPROJECT",
 }
 
+# ================= BOARD MEETING DETECTION =================
+BOARD_MEET_INTIMATION_PATTERN = re.compile(
+    r"\b("
+    r"board\s+meeting\s+intimation|intimation\s+of\s+board\s+meeting|"
+    r"prior\s+intimation.{0,30}board\s+meeting|"
+    r"meeting\s+of\s+the\s+board\s+of\s+directors.{0,30}(?:scheduled|to\s+be\s+held|convened)|"
+    r"board\s+meeting.{0,25}(?:scheduled|to\s+be\s+held|convened|on\s+\d)"
+    r")\b", re.I
+)
+
+BOARD_MEET_OUTCOME_PATTERN = re.compile(
+    r"\b(outcome\s+of\s+(?:the\s+)?board\s+meeting|proceedings\s+of\s+(?:the\s+)?board\s+meeting)\b", re.I
+)
+
+# Catalysts where a Board Meeting Intimation is a prime pre-event run-up play
+BOARD_MEET_CATALYSTS = {
+    "BUYBACK",
+    "BONUS_SPLIT",
+    "DIVIDEND",
+    "DELISTING",
+    "FUNDRAISE",
+    "M_AND_A",
+}
+
+# Extracts dates like "29 Dec 2026", "29th December, 2026", "December 29, 2026", "29/12/2026", "29-12-2026"
+MEETING_DATE_PATTERN = re.compile(
+    r"\b("
+    r"(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\s+"
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r",?\s+20\d{2}"
+    r"|"
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r"\s+(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?,?\s+20\d{2}"
+    r"|"
+    r"(?:0?[1-9]|[12]\d|3[01])[-/.](?:0?[1-9]|1[0-2])[-/.]20\d{2}"
+    r")\b", re.I
+)
+
 # ================= KEYWORD RULES =================
 CATALYST_PATTERNS = {
     "BUYBACK": re.compile(
         r"\b(buyback|buy-back|buy\s+back)\b", re.I
     ),
     "BONUS_SPLIT": re.compile(
-        r"\b(bonus|stock\s+split|sub-division|subdivision\s+of)\b", re.I
+        r"\b(bonus\s+issue|bonus\s+shares|issue\s+of\s+bonus|stock\s+split|sub-division|subdivision\s+of)\b", re.I
     ),
     "DIVIDEND": re.compile(
         r"\b(special\s+dividend)\b", re.I
@@ -68,13 +93,13 @@ CATALYST_PATTERNS = {
     ),
     "ORDER": re.compile(
         r"\b("
-        r"award\s+of\s+order|receipt\s+of\s+order|"
-        r"bagging.{0,20}(?:order|contract)|receiving.{0,20}(?:order|contract)|"
-        r"bagged\s+(?:an?\s+)?(?:order|contract)|received\s+(?:an?\s+)?(?:order|contract)|"
-        r"work\s+order|purchase\s+order|mega\s+order|repeat\s+order|export\s+order|order\s+worth|"
+        r"award\s+of\s+(?:order|contract)|receipt\s+of\s+(?:order|contract)|"
+        r"(?:bagging|receiving|securing|winning).{0,25}(?:order|contract|deal)|"
+        r"(?:bagged|bags|received|receives|secured|secures|won|wins)\s+(?:an?\s+|new\s+|major\s+|prestigious\s+|export\s+)?(?:order|contract|deal|tender|project)|"
+        r"work\s+order|purchase\s+order|mega\s+order|repeat\s+order|export\s+(?:order|contract)|new\s+order|sub[\s-]+contract|order\s+worth|"
         r"letter\s+of\s+(?:award|intent|acceptance)|"
         r"contract\s+(?:awarded|extension|worth|value|signed)|"
-        r"l1\s+bidder|l-1\s+bidder|lowest\s+bidder|"
+        r"l1\s+bidder|l-1\s+bidder|lowest\s+bidder|empanelment|consortium|"
         r"long[\s-]+term\s+(?:supply\s+)?(?:agreement|contract)|"
         r"(?:supply|master|framework|manufacturing|offtake)\s+agreement|"
         r"signed\s+(?:an?\s+)?(?:amendment|agreement|contract|mou|pact|deal)|"
@@ -82,7 +107,22 @@ CATALYST_PATTERNS = {
         r"memorandum\s+of\s+understanding|mou|joint\s+venture"
         r")\b", re.I
     ),
-    # Tightened: only major structural M&A / Demerger events (no routine Reg 30 acquisitions)
+    "APPROVAL": re.compile(
+        r"\b("
+        r"usfda|us\s+fda|anda\s+approval|establishment\s+inspection\s+report|zero\s+observations|"
+        r"(?:dcgi|cdsco|ema|dgca)\s+approval|"
+        r"patent\s+granted|grant\s+of\s+patent|"
+        r"pli\s+scheme|production\s+linked\s+incentive|"
+        r"industrial\s+licen[cs]e|defence\s+licen[cs]e"
+        r")\b", re.I
+    ),
+    "FUNDRAISE": re.compile(
+        r"\b("
+        r"preferential\s+(?:issue|allotment|basis)|"
+        r"qualified\s+institutional\s+placement|\bqip\b|"
+        r"convertible\s+warrants|rights\s+issue|strategic\s+investment"
+        r")\b", re.I
+    ),
     "M_AND_A": re.compile(
         r"\b("
         r"demerger|merger|amalgamation|scheme\s+of\s+arrangement|"
@@ -90,7 +130,18 @@ CATALYST_PATTERNS = {
         r")\b", re.I
     ),
     "CAPEX": re.compile(
-        r"\b(commercial\s+production|capacity\s+expansion|commissioning\s+of)\b", re.I
+        r"\b("
+        r"commercial\s+(?:production|operations)|capacity\s+expansion|commissioning\s+of|"
+        r"greenfield|brownfield|new\s+(?:plant|manufacturing\s+facility)|"
+        r"launch\s+of\s+new\s+product"
+        r")\b", re.I
+    ),
+    "TURNAROUND": re.compile(
+        r"\b("
+        r"debt[\s-]+free|one\s+time\s+settlement|\bots\s+with\b|"
+        r"credit\s+rating\s+upgrad|rating\s+upgraded|upgradation\s+of\s+credit\s+rating|"
+        r"resolution\s+plan\s+approved|revocation\s+of\s+suspension"
+        r")\b", re.I
     ),
 }
 
@@ -98,7 +149,9 @@ NOISE_PATTERN = re.compile(
     r"(?:\b(?:"
     r"newspaper\s+publication|newspaper\s+clipping|closure\s+of\s+trading\s+window|"
     r"loss\s+of\s+share\s+certificate|duplicate\s+share\s+certificate|intimation\s+of\s+loss|"
-    r"transcript\s+of\s+earnings|audio\s+recording|"
+    r"transcript\s+of\s+earnings|audio\s+recording|investor\s+presentation|analyst.{0,15}meet|"
+    r"intimation\s+of\s+schedule\s+of\s+(?:analyst|investor)|postal\s+ballot|scrutinizer|voting\s+results|"
+    r"reaffirmation|reaffirmed|"
     r"tripartite\s+agreement|listing\s+agreement|escrow\s+agreement|depository\s+agreement|"
     r"incorporation\s+of\s+(?:a\s+)?(?:company|subsidiary|wholly\s+owned\s+subsidiary|step[\s-]+down\s+subsidiary|spv)|"
     r"section\s+8\s+of\s+the\s+companies\s+act|limited\s+by\s+guarantee|"
@@ -120,8 +173,11 @@ CATEGORY_BADGE = {
     "DIVIDEND": "💵 SPECIAL DIVIDEND",
     "DELISTING": "🚪 DELISTING",
     "ORDER": "🏗️ ORDER / DEAL WIN",
+    "APPROVAL": "🧬 REGULATORY / USFDA",
+    "FUNDRAISE": "📈 FUNDRAISE / QIP / PREF",
     "M_AND_A": "🤝 M&A / DEMERGER",
     "CAPEX": "🏭 CAPEX / EXPANSION",
+    "TURNAROUND": "🚀 TURNAROUND / UPGRADE",
     "VIP": "⭐ VIP WATCHLIST",
 }
 
@@ -150,7 +206,7 @@ alert_queue: queue.Queue = queue.Queue()
 
 seen_ids: dict[str, float] = {}
 seen_dedup: dict[str, float] = {}
-stats = {"bse_polls": 0, "nse_polls": 0, "alerts_sent": 0, "ai_hits": 0}
+stats = {"bse_polls": 0, "nse_polls": 0, "alerts_sent": 0}
 
 
 def now_ist() -> datetime:
@@ -203,23 +259,46 @@ def save_state() -> None:
         print(f"[STATE] Save error: {e}")
 
 
-def match_filing(company: str, symbol: str, text: str) -> str | None:
+def match_filing(company: str, symbol: str, text: str) -> tuple[str | None, bool, str]:
+    """Returns (category, is_board_meet_intimation, meeting_date_str)."""
     clean_text = re.sub(r"\s+", " ", re.sub(r"[_/]+", " ", text))
     if NOISE_PATTERN.search(clean_text):
-        return None
+        return None, False, ""
+
     clean_text = STATUTE_TITLE_PATTERN.sub(" ", clean_text)
+
+    matched_cat = None
     for category, pattern in CATALYST_PATTERNS.items():
         if pattern.search(clean_text):
-            return category
-    upper_ident = f"{symbol} {company}".upper()
-    if any(vip in upper_ident for vip in VIP_WATCHLIST):
-        return "VIP"
-    return None
+            matched_cat = category
+            break
+
+    if not matched_cat:
+        upper_ident = f"{symbol} {company}".upper()
+        if any(vip in upper_ident for vip in VIP_WATCHLIST):
+            matched_cat = "VIP"
+
+    if not matched_cat:
+        return None, False, ""
+
+    is_bm_intimation = (
+        matched_cat in BOARD_MEET_CATALYSTS
+        and bool(BOARD_MEET_INTIMATION_PATTERN.search(clean_text))
+        and not bool(BOARD_MEET_OUTCOME_PATTERN.search(clean_text))
+    )
+
+    meeting_date = ""
+    if is_bm_intimation:
+        date_match = MEETING_DATE_PATTERN.search(text)
+        if date_match:
+            meeting_date = date_match.group(1).strip()
+
+    return matched_cat, is_bm_intimation, meeting_date
 
 
-def claim_if_new(raw_id: str, company: str, category: str) -> bool:
+def claim_if_new(raw_id: str, company: str, dedup_cat: str) -> bool:
     now_ts = time.time()
-    dedup_key = f"{normalize_company(company)}|{category}"
+    dedup_key = f"{normalize_company(company)}|{dedup_cat}"
     with state_lock:
         if raw_id in seen_ids:
             return False
@@ -277,19 +356,22 @@ def process_candidate(
                 seen_ids[raw_id] = time.time()
             return "stale"
 
-    category = match_filing(company, symbol, subject)
+    category, is_bm, meeting_date = match_filing(company, symbol, subject)
     if not category:
         with state_lock:
             seen_ids[raw_id] = time.time()
         return "ignored"
 
-    if not claim_if_new(raw_id, company, category):
+    dedup_cat = f"BM_{category}" if is_bm else category
+    if not claim_if_new(raw_id, company, dedup_cat):
         return "seen"
 
     alert_queue.put(
         {
             "exchange": exchange,
             "category": category,
+            "is_bm": is_bm,
+            "meeting_date": meeting_date,
             "company": company,
             "symbol": symbol,
             "subject": subject,
@@ -494,7 +576,7 @@ def nse_sweep_once() -> None:
         session.close()
 
 
-# ================= SINGLE-GO TELEGRAM DISPATCHER =================
+# ================= TELEGRAM DISPATCHER =================
 def telegram_worker() -> None:
     session = cf_requests.Session()
     tg_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
@@ -530,7 +612,8 @@ def telegram_worker() -> None:
                 post_tg(item["system_msg"], silent=True)
                 continue
 
-            badge = CATEGORY_BADGE.get(item["category"], item["category"])
+            base_badge = CATEGORY_BADGE.get(item["category"], item["category"])
+            badge = f"📅 BOARD MEET • {base_badge}" if item["is_bm"] else base_badge
             comp = html.escape(item["company"])
             sym = html.escape(item["symbol"])
             exch = item["exchange"]
@@ -541,18 +624,16 @@ def telegram_worker() -> None:
                 f"🏢 <b>{comp}</b> (<code>{sym}</code>)"
             )
 
-            # Single-go 1-2 line numeric AI summary (graceful fallback if PDF/API fails)
-            summary_block = ""
-            if (
-                GEMINI_API_KEY
-                and item["pdf_url"]
-                and item["category"] in AI_SUMMARY_CATEGORIES
-            ):
-                hit = get_filing_hit(item["pdf_url"], item["category"])
-                if hit:
-                    summary_block = f"\n💡 <i>{html.escape(hit)}</i>"
-                    with state_lock:
-                        stats["ai_hits"] += 1
+            bm_date_line = ""
+            if item["is_bm"]:
+                m_date = html.escape(item["meeting_date"]) if item["meeting_date"] else "Check PDF"
+                bm_date_line = f"\n📆 <b>Board Meet Date:</b> {m_date}"
+
+            # Instant, zero-latency filing headline from the exchange feed
+            clean_subj = re.sub(r"\s+", " ", item.get("subject") or "").strip()
+            if len(clean_subj) > 220:
+                clean_subj = clean_subj[:217].rstrip() + "..."
+            headline_block = f"\n📝 <i>{html.escape(clean_subj)}</i>" if clean_subj else ""
 
             time_line = ""
             if item["filing_dt"]:
@@ -568,15 +649,14 @@ def telegram_worker() -> None:
                 if item["pdf_url"]
                 else ""
             )
-            footer_block = f"{time_line}{pdf_line}"
 
-            msg = f"{header_block}{summary_block}{footer_block}"
+            msg = f"{header_block}{bm_date_line}{headline_block}{time_line}{pdf_line}"
             msg_id = post_tg(msg, silent=False)
 
             if msg_id is not None:
                 with state_lock:
                     stats["alerts_sent"] += 1
-                print(f"[ALERT SENT] [{exch}] {item['category']} | {item['company']}")
+                print(f"[ALERT SENT] [{exch}] {'BM_' if item['is_bm'] else ''}{item['category']} | {item['company']}")
 
             save_state()
         except Exception as e:
@@ -614,17 +694,16 @@ def main() -> None:
             start_str = now_ist().strftime("%H:%M:%S IST")
             end_time = time.monotonic() + (RUN_MINUTES * 60)
             last_heartbeat = time.monotonic()
-            ai_status = "ON (inline 1-2L)" if GEMINI_API_KEY else "OFF (no key)"
             print(
                 f"[SYS] LIVE Fast Screener started at {start_str} "
-                f"| Duration: {RUN_MINUTES}m | BSE: {BSE_POLL_SECONDS}s | NSE: {NSE_POLL_SECONDS}s | AI: {ai_status}"
+                f"| Duration: {RUN_MINUTES}m | BSE: {BSE_POLL_SECONDS}s | NSE: {NSE_POLL_SECONDS}s"
             )
             if SEND_STARTUP_PING:
                 alert_queue.put(
                     {
                         "system_msg": (
                             f"🟢 <b>Exchange Screener Live</b> ({start_str})\n"
-                            f"⚡ BSE: {BSE_POLL_SECONDS}s • NSE: {NSE_POLL_SECONDS}s • AI PDF: {ai_status}"
+                            f"⚡ BSE: {BSE_POLL_SECONDS}s • NSE: {NSE_POLL_SECONDS}s"
                         )
                     }
                 )
@@ -641,10 +720,9 @@ def main() -> None:
                         b_cnt = stats["bse_polls"]
                         n_cnt = stats["nse_polls"]
                         a_cnt = stats["alerts_sent"]
-                        ai_cnt = stats["ai_hits"]
                     print(
                         f"[HEARTBEAT] {now_ist().strftime('%H:%M:%S IST')} "
-                        f"| BSE: {b_cnt} | NSE: {n_cnt} | Alerts: {a_cnt} | AI Summaries: {ai_cnt}"
+                        f"| BSE: {b_cnt} | NSE: {n_cnt} | Alerts: {a_cnt}"
                     )
                     last_heartbeat = time.monotonic()
     finally:
